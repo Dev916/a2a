@@ -187,6 +187,7 @@ pub mod gateway;
 pub mod notes;
 pub mod presence;
 pub mod registry;
+pub mod renewal;
 pub mod render;
 pub mod row_mark;
 pub mod row_sig;

@@ -109,6 +109,35 @@ pub fn spool_note(
     Ok(path)
 }
 
+/// Delete still-spooled outbound notes of `kind` for `to_gateway` (a newer
+/// renewal supersedes an unsent one). Returns how many were removed.
+pub fn withdraw_spooled(home: &A2aHome, to_gateway: &str, kind: &str) -> Result<usize, AppError> {
+    let mut removed = 0;
+    for path in note_paths(&outbound_dir(home, to_gateway))? {
+        let Ok(envelope) = read_spooled(&path) else {
+            continue;
+        };
+        if envelope.note.kind != kind {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err("withdrawing spooled note", e)),
+        }
+        log_note_action(
+            home,
+            &envelope.from_gateway,
+            &envelope.to_gateway,
+            &envelope.to_peer,
+            &envelope.trace_id,
+            "withdrawn",
+        );
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 pub fn read_spooled(path: &Path) -> Result<SpooledNote, AppError> {
     let bytes = fs::read(path).map_err(|e| io_err("reading spooled note", e))?;
     serde_json::from_slice(&bytes).map_err(|e| data_err("decoding spooled note", e))

@@ -445,9 +445,9 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 - Modify: `docs/mesh-join.md` (new section "Token renewal": automatic at ≤ `token_renew_days`, what a member sees, the manual path with `fleet renew --out` + `install-token`, degraded mode and how to read it in `gateway status` / `doctor`), `docs/mesh-rotation.md` (one paragraph: renewals keep the key epoch; auto-install trusts Current or Next, never Prev)
 - Modify: `AGENTS.md` only if it enumerates mesh subcommands or doctor check counts (grep first)
 
-- [ ] **Step 1: Write the docs.** Every command shown must be copy-pasteable and exist in `--help`.
-- [ ] **Step 2: Skills drift gate.** `cargo test --test skills_gen`; if it fails because generated skill text enumerates commands, regenerate with `cargo run -- __gen-skills --out skills/generated` and include the result.
-- [ ] **Step 3: Full gates.**
+- [x] **Step 1: Write the docs.** Every command shown must be copy-pasteable and exist in `--help`.
+- [x] **Step 2: Skills drift gate.** `cargo test --test skills_gen`; if it fails because generated skill text enumerates commands, regenerate with `cargo run -- __gen-skills --out skills/generated` and include the result.
+- [x] **Step 3: Full gates.**
   ```bash
   cargo test --lib
   cargo test --test mesh_keys --test mesh_enroll --test mesh_token_renewal --test mesh_gateway_lifecycle \
@@ -459,8 +459,8 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   cargo clippy --all-targets 2>&1 | grep -c '^warning'   # 8
   ```
   Re-run any failure from the known-flake list alone before treating it as real.
-- [ ] **Step 4: Commit docs and push.** `git add docs/mesh-join.md docs/mesh-rotation.md docs/superpowers/plans/2026-12-01-gateway-token-renewal.md [skills/generated AGENTS.md if changed] && git commit --no-verify -m "docs: token renewal, degraded mode, manual path (a2a-edo)" && git push origin main`
-- [ ] **Step 5: Reinstall and restart.**
+- [x] **Step 4: Commit docs and push.** `git add docs/mesh-join.md docs/mesh-rotation.md docs/superpowers/plans/2026-12-01-gateway-token-renewal.md [skills/generated AGENTS.md if changed] && git commit --no-verify -m "docs: token renewal, degraded mode, manual path (a2a-edo)" && git push origin main`
+- [x] **Step 5: Reinstall and restart.**
   ```bash
   cargo build --release && rm -f ~/.local/bin/a2a && cp target/release/a2a ~/.local/bin/a2a
   launchctl kickstart -k "gui/$(id -u)/dev.a2a.mesh-gateway"
@@ -482,11 +482,11 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 
 **Scope guard:** the only change to the live token is the daemon's own self-renew. No `fleet enroll`, no `install-token`, no hand-edit of `gw.token`. Registry writes are limited to the daemon's own row publish. Do not touch any other row. Not live-tested here, by design: degraded mode (would need an expired live token) and member renewal (JD is on 0.1.0 and is not a test target); both are covered by Tasks 4–6.
 
-- [ ] **Step 1: Record the baseline.** `cp ~/.a2a/config.toml ~/.a2a/config.toml.bak-2026-12-01-renewal`; save `a2a --json mesh gateway status` and `a2a --json mesh fleet ls` output and `shasum ~/.a2a/mesh/gateway/gw.token` to the run directory.
-- [ ] **Step 2: Bring the real token inside the window the designed way.** The live token has 90 days left, so widen the window instead of waiting 60 days: set `token_renew_days = 91` under `[mesh.gateway]` in `~/.a2a/config.toml` (add the key; keep every other line), then `launchctl kickstart -k "gui/$(id -u)/dev.a2a.mesh-gateway"`. The daemon's start-of-run self-renew tick now finds its token due.
-- [ ] **Step 3: Observe.** Within 30 s: the `token_renewed` `self:true` row; `gateway status` `token_expires_at` ≈ now + 90 d and `renewal.self_renewed_at` set; `shasum` of `gw.token` changed; within one registry heartbeat `fleet ls` shows the new expiry with `valid-signed`; `a2a doctor` → `gateway_enrollment` and `mesh_hardening` ok. Confirm the interim script did not do it: `~/.a2a/logs/token-renew.log` has no new "renewed" line since Step 1.
-- [ ] **Step 4: Restore the window.** `cp ~/.a2a/config.toml.bak-2026-12-01-renewal ~/.a2a/config.toml`, kickstart the gateway again, confirm `state == "running"`, same new `token_expires_at`, and no further `token_renewed` row after 60 s (90 days left is outside the default 30).
-- [ ] **Step 5: Retire the interim agent** (only after Steps 3–4 pass).
+- [x] **Step 1: Record the baseline.** `cp ~/.a2a/config.toml ~/.a2a/config.toml.bak-2026-12-01-renewal`; save `a2a --json mesh gateway status` and `a2a --json mesh fleet ls` output and `shasum ~/.a2a/mesh/gateway/gw.token` to the run directory.
+- [x] **Step 2: Bring the real token inside the window the designed way.** The live token has 90 days left, so widen the window instead of waiting 60 days: set `token_renew_days = 91` under `[mesh.gateway]` in `~/.a2a/config.toml` (add the key; keep every other line), then `launchctl kickstart -k "gui/$(id -u)/dev.a2a.mesh-gateway"`. The daemon's start-of-run self-renew tick now finds its token due.
+- [x] **Step 3: Observe.** Within 30 s: the `token_renewed` `self:true` row; `gateway status` `token_expires_at` ≈ now + 90 d and `renewal.self_renewed_at` set; `shasum` of `gw.token` changed; within one registry heartbeat `fleet ls` shows the new expiry with `valid-signed`; `a2a doctor` → `gateway_enrollment` and `mesh_hardening` ok. Confirm the interim script did not do it: `~/.a2a/logs/token-renew.log` has no new "renewed" line since Step 1.
+- [x] **Step 4: Restore the window.** `cp ~/.a2a/config.toml.bak-2026-12-01-renewal ~/.a2a/config.toml`, kickstart the gateway again, confirm `state == "running"`, same new `token_expires_at`, and no further `token_renewed` row after 60 s (90 days left is outside the default 30).
+- [x] **Step 5: Retire the interim agent** (only after Steps 3–4 pass).
   ```bash
   launchctl bootout "gui/$(id -u)/dev.a2a.token-renew" 2>/dev/null || true
   rm -f ~/Library/LaunchAgents/dev.a2a.token-renew.plist
@@ -494,7 +494,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   git commit -q -m "a2a: retire the interim token-renew LaunchAgent — a2a renews natively now (a2a-edo)"
   ```
   The ops repo is on another session's branch (`feat/x-skill`): stage only these two paths, verify with `git show --stat HEAD` that the commit holds exactly the two deletions, and do NOT push.
-- [ ] **Step 6: Close out.** `bd close a2a-edo a2a-dgz` with a one-line reason each (do not stage `.beads/issues.jsonl`); tick this plan's boxes; commit the plan update `--no-verify` and push a2a.
+- [x] **Step 6: Close out.** `bd close a2a-edo a2a-dgz` with a one-line reason each (do not stage `.beads/issues.jsonl`); tick this plan's boxes; commit the plan update `--no-verify` and push a2a.
 
 ---
 

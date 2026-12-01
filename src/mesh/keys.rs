@@ -692,11 +692,37 @@ pub fn enroll_gateway_token_at_epoch_with(
     Ok((token, claims, issuer))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallGuard {
+    /// Pushed renewals: the issuer must be the Current or Next root and the
+    /// token must expire strictly later than the one on disk.
+    Auto,
+    /// A human at the CLI: today's acceptance, naming any guard it bypassed.
+    Manual,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuardedInstall {
+    pub claims: TokenClaims,
+    pub issuer_role: RootRole,
+    pub bypassed: Vec<&'static str>,
+}
+
 pub fn install_gateway_token(
     home: &A2aHome,
     token: &str,
     clock: &dyn Clock,
 ) -> Result<TokenClaims, AppError> {
+    install_gateway_token_guarded(home, token, clock, InstallGuard::Manual)
+        .map(|installed| installed.claims)
+}
+
+pub fn install_gateway_token_guarded(
+    home: &A2aHome,
+    token: &str,
+    clock: &dyn Clock,
+    guard: InstallGuard,
+) -> Result<GuardedInstall, AppError> {
     let identity = gateway_identity(home, false)?;
     let local_pubkey_b64 = gateway_public_key_b64(home)?;
     let root_pub_path = fleet_dir(home)?.join(ROOT_PUB);
@@ -708,7 +734,8 @@ pub fn install_gateway_token(
         )
         .remedy("install mesh/fleet/root.pub first"));
     }
-    let claims = verify_token(token.trim(), &RootSet::load(home)?, clock)?;
+    let roots = RootSet::load(home)?;
+    let (claims, issuer_fpr) = verify_token_with_issuer(token.trim(), &roots, clock)?;
     if claims.gateway_id != identity.gateway_id {
         return Err(token_mismatch(
             "gateway_id",
@@ -723,11 +750,35 @@ pub fn install_gateway_token(
             &claims.pubkey_b64,
         ));
     }
+    let issuer_role = roots
+        .role_of(&issuer_fpr)
+        .ok_or_else(|| token_invalid("issuing root is not in the held root set"))?;
+    let current_exp = gateway_token(home)
+        .ok()
+        .and_then(|current| verify_token_no_clock(&current, &roots).ok())
+        .map(|(current, _issuer)| current.exp);
+    let mut bypassed = Vec::new();
+    if issuer_role == RootRole::Prev {
+        if guard == InstallGuard::Auto {
+            return Err(token_issuer_retired(&issuer_fpr));
+        }
+        bypassed.push("issuer_retired");
+    }
+    if let Some(current_exp) = current_exp.filter(|current_exp| claims.exp <= *current_exp) {
+        if guard == InstallGuard::Auto {
+            return Err(token_not_newer(claims.exp, current_exp));
+        }
+        bypassed.push("not_newer");
+    }
     write_string_0600(
         &gateway_dir(home)?.join(GW_TOKEN),
         &(token.trim().to_string() + "\n"),
     )?;
-    Ok(claims)
+    Ok(GuardedInstall {
+        claims,
+        issuer_role,
+        bypassed,
+    })
 }
 
 pub fn install_root_next(
@@ -1178,6 +1229,24 @@ fn remove_file_if_present(path: &Path, context: &'static str) -> Result<(), AppE
 
 fn rename_file(from: &Path, to: &Path, context: &'static str) -> Result<(), AppError> {
     fs::rename(from, to).map_err(|error| io_err(context, error))
+}
+
+fn token_issuer_retired(issuer_fpr: &str) -> AppError {
+    AppError::new(
+        "TOKEN_ISSUER_RETIRED",
+        ExitCode::Precondition,
+        format!("gateway token was signed by the retired (prev) fleet root {issuer_fpr}"),
+    )
+    .remedy("ask the fleet root to mint a token with the current root; `a2a mesh gateway install-token` can still install it by hand for recovery")
+}
+
+fn token_not_newer(exp: i64, current_exp: i64) -> AppError {
+    AppError::new(
+        "TOKEN_NOT_NEWER",
+        ExitCode::Precondition,
+        format!("gateway token expires at {exp}, not later than the installed token's {current_exp}"),
+    )
+    .remedy("nothing to do: the installed token is already the newest; `a2a mesh gateway install-token` can still install an older token by hand")
 }
 
 fn token_mismatch(field: &'static str, expected: &str, actual: &str) -> AppError {

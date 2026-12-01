@@ -2,9 +2,10 @@ use a2a::home::A2aHome;
 use a2a::mesh::keys::{
     enroll_gateway_token, enroll_gateway_token_with, ensure_gateway_token, fleet_init, gateway_identity,
     fleet_root_fingerprint, fpr_of_pubkey_b64, gateway_public_key_b64,
-    gateway_public_key_fingerprint, install_gateway_token, mint_ulid, sign_token,
-    stage_root, unverified_claims, verify_announcement, verify_token, verify_token_no_clock,
-    verify_token_with_issuer, Clock, RootRole, RootSet, RootSigner, TestClock, TokenClaims,
+    gateway_public_key_fingerprint, install_gateway_token, install_gateway_token_guarded,
+    mint_ulid, promote_root, sign_token, stage_root, unverified_claims, verify_announcement,
+    verify_token, verify_token_no_clock, verify_token_with_issuer, Clock, InstallGuard, RootRole,
+    RootSet, RootSigner, TestClock, TokenClaims,
     SKEW_TOLERANCE_SECS,
 };
 use chrono::{TimeZone, Utc};
@@ -457,4 +458,183 @@ fn verify_token_no_clock_accepts_an_expired_token_and_names_the_issuing_root() {
     let (without_clock, issuing_root_fpr) = verify_token_no_clock(&token, &roots).unwrap();
     assert_eq!(without_clock, claims);
     assert_eq!(issuing_root_fpr, expected_root_fpr);
+}
+
+/// Guarded install (a2a-edo): issuer role and "strictly newer" are checked
+/// before `gw.token` is written.
+mod guarded {
+    use super::*;
+
+    fn guarded_fixture() -> (tempfile::TempDir, A2aHome, tempfile::TempDir, A2aHome, String, String) {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root_home = home_in(&root_tmp);
+        let join_tmp = tempfile::tempdir().unwrap();
+        let join_home = home_in(&join_tmp);
+        fleet_init(&root_home).unwrap();
+        let identity = gateway_identity(&join_home, false).unwrap();
+        let pubkey_b64 = gateway_public_key_b64(&join_home).unwrap();
+        copy_root_pubs(&root_tmp, &join_tmp);
+        (root_tmp, root_home, join_tmp, join_home, identity.gateway_id, pubkey_b64)
+    }
+
+    fn copy_root_pubs(root_tmp: &tempfile::TempDir, join_tmp: &tempfile::TempDir) {
+        let dest = join_tmp.path().join("mesh/fleet");
+        fs::create_dir_all(&dest).unwrap();
+        for name in ["root.pub", "root.pub.next", "root.pub.prev"] {
+            let _ = fs::remove_file(dest.join(name));
+            let src = root_tmp.path().join("mesh/fleet").join(name);
+            if src.exists() {
+                fs::copy(&src, dest.join(name)).unwrap();
+            }
+        }
+    }
+
+    fn days_ago(days: i64) -> TestClock {
+        TestClock::new(Utc::now() - chrono::Duration::days(days))
+    }
+
+    fn now_clock() -> TestClock {
+        TestClock::new(Utc::now())
+    }
+
+    fn token_path(join_tmp: &tempfile::TempDir) -> std::path::PathBuf {
+        join_tmp.path().join("mesh/gateway/gw.token")
+    }
+
+    #[test]
+    fn auto_guard_installs_a_newer_token_from_the_current_root() {
+        let (_root_tmp, root_home, join_tmp, join_home, gateway_id, pubkey) = guarded_fixture();
+        let old = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &days_ago(61)).unwrap();
+        install_gateway_token(&join_home, &old, &now_clock()).unwrap();
+        let fresh = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &now_clock()).unwrap();
+
+        let installed =
+            install_gateway_token_guarded(&join_home, &fresh, &now_clock(), InstallGuard::Auto)
+                .unwrap();
+        assert_eq!(installed.issuer_role, RootRole::Current);
+        assert!(installed.bypassed.is_empty(), "{:?}", installed.bypassed);
+        assert_eq!(installed.claims.gateway_id, gateway_id);
+        assert_eq!(fs::read_to_string(token_path(&join_tmp)).unwrap().trim(), fresh);
+    }
+
+    #[test]
+    fn auto_guard_refuses_a_token_that_is_not_newer_and_leaves_the_file_untouched() {
+        let (_root_tmp, root_home, join_tmp, join_home, gateway_id, pubkey) = guarded_fixture();
+        let old = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &days_ago(61)).unwrap();
+        let fresh = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &now_clock()).unwrap();
+        install_gateway_token(&join_home, &fresh, &now_clock()).unwrap();
+        let before = fs::read(token_path(&join_tmp)).unwrap();
+
+        let err = install_gateway_token_guarded(&join_home, &old, &now_clock(), InstallGuard::Auto)
+            .unwrap_err();
+        assert_eq!(err.code, "TOKEN_NOT_NEWER");
+        assert_eq!(fs::read(token_path(&join_tmp)).unwrap(), before);
+
+        let err = install_gateway_token_guarded(&join_home, &fresh, &now_clock(), InstallGuard::Auto)
+            .unwrap_err();
+        assert_eq!(err.code, "TOKEN_NOT_NEWER");
+        assert_eq!(fs::read(token_path(&join_tmp)).unwrap(), before);
+    }
+
+    #[test]
+    fn auto_guard_accepts_when_the_current_token_is_expired_or_missing() {
+        let (_root_tmp, root_home, join_tmp, join_home, gateway_id, pubkey) = guarded_fixture();
+        let expired = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &days_ago(91)).unwrap();
+        fs::create_dir_all(token_path(&join_tmp).parent().unwrap()).unwrap();
+        fs::write(token_path(&join_tmp), format!("{expired}\n")).unwrap();
+        let fresh = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &now_clock()).unwrap();
+
+        install_gateway_token_guarded(&join_home, &fresh, &now_clock(), InstallGuard::Auto).unwrap();
+        assert_eq!(fs::read_to_string(token_path(&join_tmp)).unwrap().trim(), fresh);
+
+        fs::remove_file(token_path(&join_tmp)).unwrap();
+        let installed =
+            install_gateway_token_guarded(&join_home, &fresh, &now_clock(), InstallGuard::Auto)
+                .unwrap();
+        assert!(installed.bypassed.is_empty());
+        assert_eq!(fs::read_to_string(token_path(&join_tmp)).unwrap().trim(), fresh);
+    }
+
+    #[test]
+    fn auto_guard_refuses_a_prev_root_signed_token() {
+        let (root_tmp, root_home, join_tmp, join_home, gateway_id, pubkey) = guarded_fixture();
+        let held = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &days_ago(61)).unwrap();
+        install_gateway_token(&join_home, &held, &now_clock()).unwrap();
+        stage_root(&root_home, &now_clock(), false).unwrap();
+        copy_root_pubs(&root_tmp, &join_tmp);
+
+        let (next_signed, _issuer) = enroll_gateway_token_with(
+            &root_home,
+            &gateway_id,
+            &pubkey,
+            RootSigner::Next,
+            &now_clock(),
+        )
+        .unwrap();
+        let old_root_signed =
+            enroll_gateway_token(&root_home, &gateway_id, &pubkey, &now_clock()).unwrap();
+        let installed =
+            install_gateway_token_guarded(&join_home, &next_signed, &now_clock(), InstallGuard::Auto)
+                .unwrap();
+        assert_eq!(installed.issuer_role, RootRole::Next);
+
+        // Put the 61-day-old token back so the old-root token would be newer.
+        fs::write(token_path(&join_tmp), format!("{held}\n")).unwrap();
+        promote_root(&root_home, &now_clock()).unwrap();
+        copy_root_pubs(&root_tmp, &join_tmp);
+        let before = fs::read(token_path(&join_tmp)).unwrap();
+        let err = install_gateway_token_guarded(
+            &join_home,
+            &old_root_signed,
+            &now_clock(),
+            InstallGuard::Auto,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "TOKEN_ISSUER_RETIRED");
+        assert_eq!(fs::read(token_path(&join_tmp)).unwrap(), before);
+
+        let manual = install_gateway_token_guarded(
+            &join_home,
+            &old_root_signed,
+            &now_clock(),
+            InstallGuard::Manual,
+        )
+        .unwrap();
+        assert_eq!(manual.issuer_role, RootRole::Prev);
+        assert_eq!(manual.bypassed, vec!["issuer_retired"]);
+    }
+
+    #[test]
+    fn manual_guard_installs_an_older_token_and_names_the_bypassed_guard() {
+        let (_root_tmp, root_home, join_tmp, join_home, gateway_id, pubkey) = guarded_fixture();
+        let old = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &days_ago(61)).unwrap();
+        let fresh = enroll_gateway_token(&root_home, &gateway_id, &pubkey, &now_clock()).unwrap();
+        install_gateway_token(&join_home, &fresh, &now_clock()).unwrap();
+
+        let installed =
+            install_gateway_token_guarded(&join_home, &old, &now_clock(), InstallGuard::Manual)
+                .unwrap();
+        assert_eq!(installed.bypassed, vec!["not_newer"]);
+        assert_eq!(installed.issuer_role, RootRole::Current);
+        assert_eq!(fs::read_to_string(token_path(&join_tmp)).unwrap().trim(), old);
+    }
+
+    #[test]
+    fn guarded_install_keeps_todays_identity_checks() {
+        let (_root_tmp, root_home, join_tmp, join_home, _gateway_id, pubkey) = guarded_fixture();
+        let other_tmp = tempfile::tempdir().unwrap();
+        let other_home = home_in(&other_tmp);
+        let other = gateway_identity(&other_home, false).unwrap();
+        let foreign = enroll_gateway_token(&root_home, &other.gateway_id, &pubkey, &now_clock()).unwrap();
+
+        let expected = install_gateway_token(&join_home, &foreign, &now_clock()).unwrap_err();
+        assert_eq!(expected.code, "TOKEN_MISMATCH");
+        for guard in [InstallGuard::Auto, InstallGuard::Manual] {
+            let err = install_gateway_token_guarded(&join_home, &foreign, &now_clock(), guard)
+                .unwrap_err();
+            assert_eq!(err.code, expected.code, "{guard:?}");
+            assert_eq!(err.message, expected.message, "{guard:?}");
+        }
+        assert!(!token_path(&join_tmp).exists());
+    }
 }

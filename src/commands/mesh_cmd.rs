@@ -1378,11 +1378,16 @@ fn run_gateway(
         }
         MeshGatewayCmd::InstallToken { file } => {
             let token = token_input(file)?;
-            let claims = crate::mesh::keys::install_gateway_token(
+            let installed = crate::mesh::keys::install_gateway_token_guarded(
                 home,
                 token.trim(),
                 &crate::mesh::keys::SystemClock,
+                crate::mesh::keys::InstallGuard::Manual,
             )?;
+            for guard in &installed.bypassed {
+                eprintln!("a2a: warning: bypassed guard: {guard} (manual install)");
+            }
+            let claims = installed.claims;
             let resigned = if home.root().join("mesh/fleet/registry.env").exists() {
                 Some(resign_gateway_row(home, cfg)?)
             } else {
@@ -1403,6 +1408,7 @@ fn run_gateway(
                 "fleet_id": claims.fleet_id,
                 "gateway_id": claims.gateway_id,
                 "exp": claims.exp,
+                "bypassed": installed.bypassed,
                 "signed_at": resigned.as_ref().map(|row| row.signed_at),
                 "row_msg_sha256": resigned.as_ref().map(|row| row.row_msg_sha256.as_str()),
             })))

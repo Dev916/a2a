@@ -559,3 +559,308 @@ fn ingress_handle_ack_delivered_stamps_the_root_ledger() {
     let entry = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
     assert!(entry.delivered_at.is_some(), "{entry:?}");
 }
+
+// ---- Root renews members (Task 5) -----------------------------------------
+
+use a2a::mesh::gateway::notes_wire::SpooledNote;
+use a2a::mesh::registry::{GatewayRow, REGISTRY_SCHEMA_VERSION};
+use a2a::mesh::renewal::MemberRenewal;
+use a2a::mesh::row_sig::RowVerdict;
+use chrono::TimeZone;
+
+/// A registry row for `gateway_id` carrying `row_token` and heart-beating at
+/// `last_heartbeat` (shape copied from `tests/common/mod.rs::mesh_gateway_row`).
+fn registry_row(
+    fleet_id: &str,
+    gateway_id: &str,
+    row_token: Option<String>,
+    last_heartbeat: chrono::DateTime<Utc>,
+) -> GatewayRow {
+    GatewayRow {
+        fleet_id: fleet_id.to_string(),
+        gateway_id: gateway_id.to_string(),
+        owner: "test-owner".to_string(),
+        endpoint_url: None,
+        pubkey_fpr: "fpr".to_string(),
+        cert_fpr: None,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+        last_heartbeat,
+        revoked_at: None,
+        schema_version: REGISTRY_SCHEMA_VERSION,
+        row_msg: None,
+        row_token,
+        row_sig: None,
+        signed_at: None,
+        revocation: None,
+    }
+}
+
+/// The row a live member publishes: its current token, heart-beating now.
+fn live_row(fleet: &Fleet, member: &A2aHome, gateway_id: &str) -> GatewayRow {
+    registry_row(
+        &keys::fleet_id(&fleet.root).unwrap(),
+        gateway_id,
+        Some(keys::gateway_token(member).unwrap()),
+        Utc::now(),
+    )
+}
+
+fn current_claims(fleet: &Fleet, member: &A2aHome) -> TokenClaims {
+    let roots = keys::RootSet::load(&fleet.root).unwrap();
+    keys::verify_token_no_clock(&keys::gateway_token(member).unwrap(), &roots)
+        .unwrap()
+        .0
+}
+
+/// Every still-spooled `token_renewal` note the root holds for `gateway`.
+fn spooled_renewals(root: &A2aHome, gateway: &str) -> Vec<SpooledNote> {
+    let Ok(entries) = fs::read_dir(root.root().join("mesh/outbound").join(gateway)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.to_string_lossy().ends_with(".json"))
+        .filter_map(|path| notes_wire::read_spooled(&path).ok())
+        .filter(|spooled| spooled.note.kind == renewal::TOKEN_RENEWAL_KIND)
+        .collect()
+}
+
+fn spooled_exp(spooled: &SpooledNote) -> i64 {
+    spooled.note.refs["token_renewal"]["exp"].as_i64().unwrap()
+}
+
+#[test]
+fn members_pass_renews_a_due_valid_signed_active_row() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let old = current_claims(&fleet, &fleet.b);
+    let rows = vec![(live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::ValidSigned)];
+
+    let block = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(
+        block,
+        json!({"role": "root", "checked": 1, "due": [fleet.gw_b], "sent": [fleet.gw_b], "skipped": {}}),
+    );
+
+    let ledger = renewal::ledger_load(&fleet.root, &fleet.gw_b).expect("ledger written");
+    assert_eq!(ledger.exp - ledger.issued_at, 90 * 86_400);
+    assert!(ledger.exp > old.exp);
+    assert!(ledger.delivered_at.is_none());
+    assert!(renewal::ledger_path(&fleet.root, &fleet.gw_b).ends_with(format!("mesh/renewals/{}.json", fleet.gw_b)));
+
+    let spooled = spooled_renewals(&fleet.root, &fleet.gw_b);
+    assert_eq!(spooled.len(), 1, "exactly one renewal note is spooled");
+    assert_eq!(spooled[0].from_gateway, root_gw);
+    assert_eq!(spooled[0].to_gateway, fleet.gw_b);
+    assert_eq!(spooled_exp(&spooled[0]), ledger.exp);
+    assert_eq!(
+        spooled[0].note.refs["token_renewal"]["key_epoch"],
+        json!(old.key_epoch),
+        "the row's key epoch is kept"
+    );
+    let sent_rows = gateway_rows(&fleet.root)
+        .into_iter()
+        .filter(|row| row["kind"] == "token_renewal_sent")
+        .collect::<Vec<_>>();
+    assert_eq!(sent_rows.len(), 1, "{sent_rows:?}");
+    assert_eq!(sent_rows[0]["gateway_id"], json!(fleet.gw_b));
+    assert_eq!(sent_rows[0]["exp"], json!(ledger.exp));
+
+    // End to end with Task 4: delivering it installs it on B.
+    assert_eq!(deliver(&fleet.root, &cfg, &fleet.gw_b, &fleet.b, 11).delivered, 1);
+    let installed = current_claims(&fleet, &fleet.b);
+    assert_eq!(installed.exp, ledger.exp);
+    assert_eq!(installed.key_epoch, old.key_epoch);
+    assert!(renewal::ledger_load(&fleet.root, &fleet.gw_b)
+        .unwrap()
+        .delivered_at
+        .is_some());
+}
+
+#[test]
+fn members_pass_skips_by_reason() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let fleet_id = keys::fleet_id(&fleet.root).unwrap();
+    let past = TestClock::new(Utc::now() - Duration::days(61));
+    enroll_at(&fleet.root, &fleet.a, &past);
+    let stale_beat = Utc::now()
+        - Duration::seconds(3 * cfg.mesh.gateway.registry_heartbeat_secs as i64 + 1);
+    let (fresh_for_a, _) = mint_for(&fleet.root, &fleet.a, &SystemClock);
+
+    let rows = vec![
+        (registry_row(&fleet_id, &root_gw, Some(keys::gateway_token(&fleet.root).unwrap()), Utc::now()), RowVerdict::ValidSigned),
+        (live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::Unsigned { stripped: false }),
+        (registry_row(&fleet_id, &fleet.gw_a, Some(keys::gateway_token(&fleet.a).unwrap()), stale_beat), RowVerdict::ValidSigned),
+        (live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::Revoked),
+        (registry_row(&fleet_id, &fleet.gw_b, Some("garbage".to_string()), Utc::now()), RowVerdict::ValidSigned),
+        (registry_row(&fleet_id, &fleet.gw_a, Some(fresh_for_a), Utc::now()), RowVerdict::ValidSigned),
+    ];
+    let block = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(block["role"], json!("root"));
+    assert_eq!(block["checked"], json!(6));
+    assert_eq!(block["sent"], json!([]));
+    assert_eq!(block["due"], json!([]));
+    assert_eq!(
+        block["skipped"],
+        json!({
+            "self": 1,
+            "not_valid_signed": 1,
+            "stale": 1,
+            "revoked": 1,
+            "token_unverifiable": 1,
+            "not_due": 1,
+        })
+    );
+    for gateway in [&root_gw, &fleet.gw_a, &fleet.gw_b] {
+        assert!(spooled_renewals(&fleet.root, gateway).is_empty(), "nothing spooled for {gateway}");
+        assert!(renewal::ledger_load(&fleet.root, gateway).is_none());
+    }
+
+    // A row whose `revoked_at` is set is revoked whatever its verdict says.
+    let mut revoked = live_row(&fleet, &fleet.b, &fleet.gw_b);
+    revoked.revoked_at = Some(Utc::now());
+    assert_eq!(
+        renewal::renew_member(&fleet.root, &cfg, &root_gw, &revoked, RowVerdict::ValidSigned, &SystemClock, false, None).unwrap(),
+        MemberRenewal::Skipped("revoked")
+    );
+    assert!(spooled_renewals(&fleet.root, &fleet.gw_b).is_empty());
+}
+
+#[test]
+fn a_second_pass_inside_the_cooldown_mints_nothing() {
+    let (fleet, _root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let rows = vec![(live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::ValidSigned)];
+
+    let first = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(first["sent"], json!([fleet.gw_b]));
+    let ledger = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
+
+    let second = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(second["sent"], json!([]));
+    assert_eq!(second["skipped"], json!({"cooldown": 1}));
+    assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1, "still one spooled note");
+    assert_eq!(renewal::ledger_load(&fleet.root, &fleet.gw_b), Some(ledger), "ledger unchanged");
+}
+
+#[test]
+fn a_new_mint_withdraws_the_previous_unsent_note() {
+    let (fleet, _root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let rows = vec![(live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::ValidSigned)];
+
+    renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    let mut ledger = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
+    let first_exp = ledger.exp;
+    ledger.sent_at = Utc::now() - Duration::days(8);
+    renewal::ledger_save(&fleet.root, &ledger).unwrap();
+    // A token minted in the same second has the same `exp`.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    let again = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(again["sent"], json!([fleet.gw_b]));
+    let spooled = spooled_renewals(&fleet.root, &fleet.gw_b);
+    assert_eq!(spooled.len(), 1, "the previous unsent note was withdrawn");
+    let newer = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
+    assert!(newer.exp > first_exp);
+    assert_eq!(spooled_exp(&spooled[0]), newer.exp, "the spooled note is the newer one");
+    assert_eq!(
+        gateway_rows(&fleet.root)
+            .iter()
+            .filter(|row| row["action"] == "withdrawn")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn members_pass_on_a_member_home_reports_role_member() {
+    let (fleet, _root_gw) = ingress_fleet();
+    let cfg_b = cfg_for(&fleet.b);
+    let rows = vec![(live_row(&fleet, &fleet.a, &fleet.gw_a), RowVerdict::ValidSigned)];
+    assert_eq!(
+        renewal::renew_members_pass(&fleet.b, &cfg_b, &rows, &SystemClock),
+        json!({"role": "member"})
+    );
+    assert!(spooled_renewals(&fleet.b, &fleet.gw_a).is_empty());
+}
+
+#[test]
+fn members_pass_with_zero_window_is_disabled() {
+    let (fleet, _root_gw) = ingress_fleet();
+    let mut cfg = cfg_for(&fleet.root);
+    cfg.mesh.gateway.token_renew_days = 0;
+    let rows = vec![(live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::ValidSigned)];
+    assert_eq!(
+        renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock),
+        json!({"role": "root", "disabled": true})
+    );
+    assert!(spooled_renewals(&fleet.root, &fleet.gw_b).is_empty());
+    assert!(renewal::ledger_load(&fleet.root, &fleet.gw_b).is_none());
+}
+
+#[test]
+fn renew_member_force_ignores_window_and_cooldown_and_returns_the_token() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let (fresh, _) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    let row = registry_row(&keys::fleet_id(&fleet.root).unwrap(), &fleet.gw_b, Some(fresh), Utc::now());
+
+    assert_eq!(
+        renewal::renew_member(&fleet.root, &cfg, &root_gw, &row, RowVerdict::ValidSigned, &SystemClock, false, None).unwrap(),
+        MemberRenewal::Skipped("not_due")
+    );
+    for _ in 0..2 {
+        let mut out = String::new();
+        let sent = renewal::renew_member(
+            &fleet.root,
+            &cfg,
+            &root_gw,
+            &row,
+            RowVerdict::ValidSigned,
+            &SystemClock,
+            true,
+            Some(&mut out),
+        )
+        .unwrap();
+        let roots = keys::RootSet::load(&fleet.root).unwrap();
+        let (claims, _) = keys::verify_token_no_clock(&out, &roots).expect("token_out is the envelope");
+        assert_eq!(sent, MemberRenewal::Sent { exp: claims.exp });
+        assert_eq!(claims.gateway_id, fleet.gw_b);
+    }
+    assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1);
+}
+
+#[test]
+fn one_bad_row_does_not_stop_the_pass() {
+    let (fleet, _root_gw) = ingress_fleet();
+    let cfg = cfg_for(&fleet.root);
+    let fleet_id = keys::fleet_id(&fleet.root).unwrap();
+    let issued_at = (Utc::now() - Duration::days(61)).timestamp();
+    // A root-signed token whose pubkey claim is not an ed25519 key: it
+    // verifies, but minting a renewal for it fails.
+    let bad_token = keys::sign_token(
+        &TokenClaims {
+            fleet_id: fleet_id.clone(),
+            gateway_id: "gw-bad-row".to_string(),
+            pubkey_b64: "AAAA".to_string(),
+            key_epoch: 0,
+            issued_at,
+            exp: issued_at + 90 * 86_400,
+        },
+        &fleet.root,
+    )
+    .unwrap();
+    let rows = vec![
+        (registry_row(&fleet_id, "gw-bad-row", Some(bad_token), Utc::now()), RowVerdict::ValidSigned),
+        (live_row(&fleet, &fleet.b, &fleet.gw_b), RowVerdict::ValidSigned),
+    ];
+    let block = renewal::renew_members_pass(&fleet.root, &cfg, &rows, &SystemClock);
+    assert_eq!(block["sent"], json!([fleet.gw_b]));
+    assert_eq!(block["skipped"], json!({"error": 1}));
+    assert!(spooled_renewals(&fleet.root, "gw-bad-row").is_empty());
+    assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1);
+}

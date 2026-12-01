@@ -8,12 +8,16 @@
 use crate::config::Config;
 use crate::home::{create_dir_0700, A2aHome};
 use crate::mesh::enroll_ledger::EnrollLedger;
+use crate::mesh::gateway::notes_wire;
 use crate::mesh::keys::{self, Clock, InstallGuard, RootSet, TokenClaims};
+use crate::mesh::registry::{self, GatewayRow, RegistryStaleness};
+use crate::mesh::row_sig::RowVerdict;
 use crate::mesh::Note;
 use crate::output::{AppError, ExitCode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -176,6 +180,186 @@ fn current_own_claims(home: &A2aHome, gateway_id: &str, pubkey_b64: &str) -> Opt
         && claims.gateway_id == gateway_id
         && claims.pubkey_b64 == pubkey_b64)
         .then_some(claims)
+}
+
+/// What one row got from the root's member pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberRenewal {
+    Sent { exp: i64 },
+    /// One of: "self", "revoked", "not_valid_signed", "stale",
+    /// "token_unverifiable", "not_due", "cooldown".
+    Skipped(&'static str),
+}
+
+/// Root only: renew one member from its registry row (spec "Root side:
+/// renewing members", steps 1-5). Only a ValidSigned, actively heart-beating,
+/// unrevoked, non-self row whose `row_token` verifies against a held root is
+/// minted for. `force` (the manual CLI) bypasses "not_due" and "cooldown"
+/// only. On `Sent`, `token_out` receives the minted envelope.
+#[allow(clippy::too_many_arguments)]
+pub fn renew_member(
+    home: &A2aHome,
+    cfg: &Config,
+    self_gateway: &str,
+    row: &GatewayRow,
+    verdict: RowVerdict,
+    clock: &dyn Clock,
+    force: bool,
+    token_out: Option<&mut String>,
+) -> Result<MemberRenewal, AppError> {
+    let now = clock.now();
+    // 1. Qualify.
+    if row.gateway_id == self_gateway {
+        return Ok(MemberRenewal::Skipped("self"));
+    }
+    if verdict == RowVerdict::Revoked || row.revoked_at.is_some() || row.revocation.is_some() {
+        return Ok(MemberRenewal::Skipped("revoked"));
+    }
+    if verdict != RowVerdict::ValidSigned {
+        return Ok(MemberRenewal::Skipped("not_valid_signed"));
+    }
+    if registry::staleness(row.last_heartbeat, now, cfg.mesh.gateway.registry_heartbeat_secs)
+        != RegistryStaleness::Active
+    {
+        return Ok(MemberRenewal::Skipped("stale"));
+    }
+    // 2. The row's token must verify against a held root, for this fleet and
+    //    this row's gateway.
+    let roots = RootSet::load(home)?;
+    let fleet_id = keys::fleet_id(home)?;
+    let claims = match row
+        .row_token
+        .as_deref()
+        .map(|token| keys::verify_token_no_clock(token, &roots))
+    {
+        Some(Ok((claims, _issuer)))
+            if claims.gateway_id == row.gateway_id && claims.fleet_id == fleet_id =>
+        {
+            claims
+        }
+        _ => return Ok(MemberRenewal::Skipped("token_unverifiable")),
+    };
+    // 3. Window.
+    let window = i64::try_from(cfg.mesh.gateway.token_renew_days).unwrap_or(i64::MAX);
+    if !force && (window == 0 || days_remaining(claims.exp, now) > window) {
+        return Ok(MemberRenewal::Skipped("not_due"));
+    }
+    // 4. Cooldown: a newer token already went out inside the last 7 days.
+    if !force {
+        if let Some(entry) = ledger_load(home, &claims.gateway_id) {
+            if entry.exp > claims.exp
+                && now.signed_duration_since(entry.sent_at).num_seconds() < MINT_COOLDOWN_SECS
+            {
+                return Ok(MemberRenewal::Skipped("cooldown"));
+            }
+        }
+    }
+    // Mint: same key and epoch, fresh 90 days.
+    let (token, minted, _issuer) = keys::enroll_gateway_token_at_epoch(
+        home,
+        &claims.gateway_id,
+        &claims.pubkey_b64,
+        claims.key_epoch,
+        clock,
+    )?;
+    // 5. Never leave a stack of renewals for an offline member.
+    notes_wire::withdraw_spooled(home, &minted.gateway_id, TOKEN_RENEWAL_KIND)?;
+    notes_wire::spool_note(
+        home,
+        cfg,
+        self_gateway,
+        &minted.gateway_id,
+        renewal_note(&minted, &token, now),
+    )?;
+    crate::mesh::gateway::append_gateway_row(
+        home,
+        &json!({
+            "ts": now,
+            "kind": "token_renewal_sent",
+            "gateway_id": minted.gateway_id,
+            "exp": minted.exp,
+        }),
+    );
+    ledger_save(
+        home,
+        &RenewalLedgerEntry {
+            gateway_id: minted.gateway_id.clone(),
+            exp: minted.exp,
+            issued_at: minted.issued_at,
+            sent_at: now,
+            delivered_at: None,
+        },
+    )?;
+    if let Some(out) = token_out {
+        *out = token;
+    }
+    Ok(MemberRenewal::Sent { exp: minted.exp })
+}
+
+/// One pass of the root's member renewal over `discover()` output; the return
+/// value is the health `renewal` block. Never fails: a per-row error is logged
+/// and counted under `skipped["error"]`, and the pass moves on.
+pub fn renew_members_pass(
+    home: &A2aHome,
+    cfg: &Config,
+    rows: &[(GatewayRow, RowVerdict)],
+    clock: &dyn Clock,
+) -> Value {
+    if !is_root_home(home) {
+        return json!({"role": "member"});
+    }
+    if cfg.mesh.gateway.token_renew_days == 0 {
+        return json!({"role": "root", "disabled": true});
+    }
+    // The daemon always has an identity; never create one from here.
+    let self_gateway = home
+        .root()
+        .join("mesh")
+        .join("gateway")
+        .join("gw.key")
+        .exists()
+        .then(|| keys::gateway_identity(home, false).ok())
+        .flatten()
+        .map(|identity| identity.gateway_id);
+    let Some(self_gateway) = self_gateway else {
+        return json!({"role": "root", "checked": rows.len(), "error": "no gateway identity"});
+    };
+    let mut due = Vec::new();
+    let mut sent = Vec::new();
+    let mut skipped: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for (row, verdict) in rows {
+        match renew_member(home, cfg, &self_gateway, row, *verdict, clock, false, None) {
+            Ok(MemberRenewal::Sent { .. }) => {
+                due.push(row.gateway_id.clone());
+                sent.push(row.gateway_id.clone());
+            }
+            Ok(MemberRenewal::Skipped(reason)) => {
+                if reason == "cooldown" {
+                    due.push(row.gateway_id.clone());
+                }
+                *skipped.entry(reason).or_default() += 1;
+            }
+            Err(err) => {
+                *skipped.entry("error").or_default() += 1;
+                crate::mesh::gateway::append_gateway_row(
+                    home,
+                    &json!({
+                        "ts": clock.now(),
+                        "kind": "token_renewal_error",
+                        "gateway_id": row.gateway_id,
+                        "code": err.code,
+                    }),
+                );
+            }
+        }
+    }
+    json!({
+        "role": "root",
+        "checked": rows.len(),
+        "due": due,
+        "sent": sent,
+        "skipped": skipped,
+    })
 }
 
 /// With no usable local token, keep the highest epoch the enrollment ledger

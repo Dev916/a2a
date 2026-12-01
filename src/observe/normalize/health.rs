@@ -164,6 +164,12 @@ fn meaningful_blocks(health: &Value) -> Vec<(&'static str, Value, Value)> {
     ) {
         blocks.push(same("rotation", payload));
     }
+    // The gateway writes `renewal` directly (absent before the first pass).
+    if let Some(payload) =
+        direct_or_projected_block(health, "renewal", &[]).filter(|block| !block.is_null())
+    {
+        blocks.push(same("renewal", payload));
+    }
     blocks
 }
 
@@ -311,6 +317,40 @@ mod tests {
         assert_eq!(event.payload, limits);
         assert_eq!(event.src.artifact, "mesh/gateway-health.json");
         assert_eq!(event.src.reference, "health_seq=7");
+    }
+
+    #[test]
+    fn renewal_block_is_forwarded_as_a_health_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("mesh")).unwrap();
+        let renewal = json!({"role": "root", "checked": 2});
+        fs::write(
+            tmp.path().join("mesh/gateway-health.json"),
+            serde_json::to_vec(&json!({
+                "health_seq": 3,
+                "written_at": "2026-12-01T04:00:00Z",
+                "renewal": renewal,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let events = normalize(tmp.path(), &Cursor::default());
+        let event = events
+            .iter()
+            .find(|event| event.kind == "renewal")
+            .expect("renewal event");
+        assert_eq!(event.plane, Plane::Health);
+        assert_eq!(event.payload, renewal);
+
+        // An absent or null renewal block emits nothing.
+        fs::write(
+            tmp.path().join("mesh/gateway-health.json"),
+            serde_json::to_vec(&json!({"health_seq": 4, "renewal": null})).unwrap(),
+        )
+        .unwrap();
+        assert!(normalize(tmp.path(), &Cursor::default())
+            .iter()
+            .all(|event| event.kind != "renewal"));
     }
 
     #[test]

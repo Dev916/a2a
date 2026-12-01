@@ -3,6 +3,7 @@ use crate::home::A2aHome;
 use crate::mesh::{
     keys::{self, Clock, SystemClock},
     registry::{self, Registry, RegistryHandle},
+    renewal,
     row_mark::{RevocationCache, RowMarkStore},
     row_sig::RowVerifyCfg,
 };
@@ -223,6 +224,10 @@ pub struct GatewayHealth {
     pub token_expiry_warning: Option<String>,
     #[serde(default)]
     pub root_mismatch_suspected: Option<Value>,
+    /// The root's token renewal block (`renewal::renew_members_pass`), or
+    /// `{"role":"member"}`. Absent until the first anti-entropy pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal: Option<Value>,
     pub loops: BTreeMap<LoopSlot, LoopHealth>,
     pub replication: replicate::ReplicationHealth,
     #[serde(default)]
@@ -258,6 +263,7 @@ impl GatewayHealth {
             days_remaining: None,
             token_expiry_warning: None,
             root_mismatch_suspected: None,
+            renewal: None,
             loops: LoopSlot::ALL
                 .into_iter()
                 .map(|slot| (slot, LoopHealth::new(slot)))
@@ -383,6 +389,21 @@ enum LoopEvent {
         refusal_code: Option<String>,
     },
     SessionEnd { slot: LoopSlot, detail: String },
+    Renewal(Value),
+}
+
+/// A member-pass block replaces the previous one, except that a
+/// `self_renewed_at` stamp (written by the self-renew timer) survives a pass
+/// that does not carry one.
+fn merge_renewal_health(current: &mut Option<Value>, mut block: Value) {
+    let carried = current
+        .as_ref()
+        .and_then(|previous| previous.get("self_renewed_at"))
+        .cloned();
+    if let (Some(stamp), Some(object)) = (carried, block.as_object_mut()) {
+        object.entry("self_renewed_at").or_insert(stamp);
+    }
+    *current = Some(block);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1233,6 +1254,11 @@ async fn supervise(
                         write_health(&root, &mut health).await?;
                         last_health_flush = Instant::now();
                     }
+                    LoopEvent::Renewal(block) => {
+                        merge_renewal_health(&mut health.renewal, block);
+                        write_health(&root, &mut health).await?;
+                        last_health_flush = Instant::now();
+                    }
                     LoopEvent::Link(event) => {
                         apply_link_health_event(&mut health, event);
                         write_health(&root, &mut health).await?;
@@ -1880,6 +1906,10 @@ where
                         health.limits = limits;
                         write_health(root, &mut health).await?;
                     }
+                    LoopEvent::Renewal(block) => {
+                        merge_renewal_health(&mut health.renewal, block);
+                        write_health(root, &mut health).await?;
+                    }
                     LoopEvent::Link(event) => {
                         apply_link_health_event(&mut health, event);
                         write_health(root, &mut health).await?;
@@ -2411,6 +2441,27 @@ async fn anti_entropy_loop(
                         cfg.links
                             .refresh_registry_cache(&cfg.home, &rows, Utc::now())
                             .await?;
+                        // The root renews due members from the same discover()
+                        // output. Blocking file + signing work; a join error is
+                        // logged and never ends the loop.
+                        let (home, config) = (cfg.home.clone(), cfg.config.clone());
+                        match tokio::task::spawn_blocking(move || {
+                            renewal::renew_members_pass(&home, &config, &rows, &SystemClock)
+                        })
+                        .await
+                        {
+                            Ok(block) => {
+                                tx.send(LoopEvent::Renewal(block)).await.ok();
+                            }
+                            Err(err) => append_gateway_row(
+                                &cfg.home,
+                                &json!({
+                                    "ts": Utc::now(),
+                                    "kind": "token_renewal_error",
+                                    "error": err.to_string(),
+                                }),
+                            ),
+                        }
                     }
                     Err(err) => {
                         if tx.send(registry_error_down(slot, &err)).await.is_err() {
@@ -2693,6 +2744,42 @@ fn io_error(path: &Path, e: std::io::Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_health_merge_keeps_a_self_renewed_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = A2aHome::resolve(Some(&tmp.path().join("home"))).unwrap();
+        let mut health = GatewayHealth::initial(&crate::config::load(&home).unwrap().0);
+        assert!(health.renewal.is_none());
+        assert!(
+            serde_json::to_value(&health).unwrap().get("renewal").is_none(),
+            "no renewal key until the first pass"
+        );
+        merge_renewal_health(&mut health.renewal, json!({"role": "member"}));
+        assert_eq!(health.renewal, Some(json!({"role": "member"})));
+
+        health.renewal = Some(json!({"role": "root", "self_renewed_at": "2026-12-01T00:00:00Z"}));
+        merge_renewal_health(
+            &mut health.renewal,
+            json!({"role": "root", "checked": 1, "due": [], "sent": [], "skipped": {}}),
+        );
+        assert_eq!(
+            health.renewal,
+            Some(json!({
+                "role": "root", "checked": 1, "due": [], "sent": [], "skipped": {},
+                "self_renewed_at": "2026-12-01T00:00:00Z",
+            }))
+        );
+        // A block that carries its own stamp wins.
+        merge_renewal_health(
+            &mut health.renewal,
+            json!({"role": "root", "self_renewed_at": "2026-12-02T00:00:00Z"}),
+        );
+        assert_eq!(health.renewal.as_ref().unwrap()["self_renewed_at"], "2026-12-02T00:00:00Z");
+        let round_trip: GatewayHealth =
+            serde_json::from_value(serde_json::to_value(&health).unwrap()).unwrap();
+        assert_eq!(round_trip.renewal, health.renewal);
+    }
 
     #[test]
     fn mesh_gateway_fields_include_the_spec_keys() {

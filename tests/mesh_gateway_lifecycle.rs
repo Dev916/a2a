@@ -935,6 +935,11 @@ fn a_running_member_whose_token_expires_degrades_and_recovers_without_a_restart(
     assert!(health["escalation"].is_null(), "{health}");
     assert_eq!(health["days_remaining"], 90, "{health}");
     assert_eq!(health["pid"].as_u64(), pid, "same process, no restart");
+    // Health is written before the `token_recovered` row: give the row a moment.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while log_rows(&home, "token_recovered").is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(log_rows(&home, "token_recovered").len(), 1);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(read_health(&home)["state"], "running");

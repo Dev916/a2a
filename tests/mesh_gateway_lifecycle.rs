@@ -195,11 +195,12 @@ fn gateway_status_is_exit_7_until_a_supervisor_writes_health() {
         .stderr(predicate::str::contains("GATEWAY_UNAVAILABLE"));
 
     let mut child = spawn_gateway(&home, &work, &[]);
+    // Any health write (a loop event, the lifecycle re-read) can land before
+    // every loop has heartbeat once: wait for both slots this test asserts.
     let health = wait_for_health_with(&home, |health| {
-        health["loops"]["registry"]["heartbeats"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1
+        ["registry", "work"]
+            .iter()
+            .all(|slot| health["loops"][slot]["heartbeats"].as_u64().unwrap_or(0) >= 1)
     });
     assert_eq!(health["state"], "running");
     assert_eq!(

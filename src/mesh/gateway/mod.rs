@@ -1219,8 +1219,14 @@ async fn supervise(
     let mut root_mismatch = link::RootMismatchWatch::default();
     let mut last_health_flush = Instant::now();
     // Lifecycle re-read (a CLI `install-token` is noticed without a restart)
-    // and the root's self-renew timer (first tick immediate).
-    let mut token_recheck = tokio::time::interval(token_recheck_interval());
+    // and the root's self-renew timer (first tick immediate). The lifecycle
+    // was loaded just before `running`, so the first re-read waits one period:
+    // an immediate extra health write here would snapshot the loops before
+    // they have all heartbeat once.
+    let mut token_recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + token_recheck_interval(),
+        token_recheck_interval(),
+    );
     token_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut self_renew_timer = tokio::time::interval(self_renew_interval());
     self_renew_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

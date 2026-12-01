@@ -66,6 +66,7 @@ pub fn router(state: AppState) -> Router {
         .route("/work", get(work))
         .route("/work/{id}", get(work_detail))
         .route("/feed", get(feed))
+        .route("/directives", get(directives))
         .route("/stream", get(stream))
         .with_state(state)
         .layer(middleware::from_fn_with_state(auth_state, auth_mw))
@@ -166,6 +167,30 @@ async fn work_detail(
         .find(|work| work.work_id == id)
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Debug, Deserialize)]
+struct DirectivesQuery {
+    limit: Option<usize>,
+}
+
+async fn directives(
+    State(state): State<AppState>,
+    Query(query): Query<DirectivesQuery>,
+) -> Result<Json<Vec<Event>>, StatusCode> {
+    let (events, _) = Observer::open(&state.home).events_since(&Cursor::default());
+    let mut events = events
+        .into_iter()
+        .filter(|event| {
+            matches!(event.kind.as_str(), "directive_sent" | "directive_outcome")
+                && event.src.artifact == "mesh/gateway/gateway.jsonl"
+        })
+        .collect::<Vec<_>>();
+    if let Some(limit) = query.limit {
+        let first = events.len().saturating_sub(limit);
+        events.drain(..first);
+    }
+    Ok(Json(events))
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,6 +764,47 @@ mod tests {
         assert_eq!(feed.as_array().unwrap().len(), 1);
         assert_eq!(feed[0]["kind"], "feed_entry");
         assert_eq!(feed[0]["payload"]["text"], "hello from feed");
+    }
+
+    #[tokio::test]
+    async fn directives_slice_returns_only_directive_kinds_newest_last() {
+        let tmp = seed_home_with_one_worker();
+        let rows = concat!(
+            "{\"ts\":\"2026-12-01T00:00:00Z\",\"kind\":\"directive_sent\",\"directive_id\":\"01KA000000000000000000SENT\",\"from_gateway\":\"gw-a\",\"to_gateway\":\"gw-b\",\"class\":\"session\",\"preview\":\"hi\"}\n",
+            "{\"ts\":\"2026-12-01T00:00:01Z\",\"kind\":\"directive_outcome\",\"directive_id\":\"01KA000000000000000000SENT\",\"from_gateway\":\"gw-b\",\"to_gateway\":\"gw-a\",\"verdict\":\"refused\",\"reason\":\"DIRECTIVE_UNGRANTED\"}\n",
+            "{\"ts\":\"2026-12-01T00:00:02Z\",\"kind\":\"deferral\",\"peer_gateway_id\":\"gw-peer\"}\n",
+            "{\"ts\":\"2026-12-01T00:00:03Z\",\"kind\":\"note\",\"action\":\"delivered\"}\n"
+        );
+        fs::create_dir_all(tmp.path().join("mesh/gateway")).unwrap();
+        fs::write(tmp.path().join("mesh/gateway/gateway.jsonl"), rows).unwrap();
+        let app = router(AppState {
+            home: tmp.path().into(),
+            token: None,
+        });
+
+        let last = app
+            .clone()
+            .oneshot(
+                Request::get("/directives?limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(last.status(), StatusCode::OK);
+        let last = body_json(last).await;
+        assert_eq!(last.as_array().unwrap().len(), 1);
+        assert_eq!(last[0]["kind"], "directive_outcome");
+
+        let all = app
+            .oneshot(Request::get("/directives").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(all.status(), StatusCode::OK);
+        let all = body_json(all).await;
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        assert_eq!(all[0]["kind"], "directive_sent");
+        assert_eq!(all[1]["payload"]["reason"], "DIRECTIVE_UNGRANTED");
     }
 
     #[tokio::test]

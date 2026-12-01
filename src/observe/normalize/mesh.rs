@@ -165,6 +165,10 @@ fn gateway_kind(value: &Value) -> Option<&'static str> {
         Some("deferral")
     } else if matches!(kind, Some("link_limit" | "limit_state_change")) {
         Some("link_limit")
+    } else if kind == Some("directive_sent") {
+        Some("directive_sent")
+    } else if kind == Some("directive_outcome") {
+        Some("directive_outcome")
     } else {
         None
     }
@@ -285,5 +289,23 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, "deferral");
         assert_eq!(events[0].payload["action"], "deferral_received");
+    }
+
+    #[test]
+    fn directive_rows_are_forwarded_with_their_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed_identity(tmp.path());
+        let rows = concat!(
+            "{\"ts\":\"2026-12-01T00:00:00Z\",\"kind\":\"directive_sent\",\"directive_id\":\"01KA000000000000000000SENT\",\"from_gateway\":\"gw-a\",\"to_gateway\":\"gw-b\",\"class\":\"session\",\"preview\":\"hi\"}\n",
+            "{\"ts\":\"2026-12-01T00:00:01Z\",\"kind\":\"directive_outcome\",\"directive_id\":\"01KA000000000000000000SENT\",\"from_gateway\":\"gw-b\",\"to_gateway\":\"gw-a\",\"verdict\":\"refused\",\"reason\":\"DIRECTIVE_UNGRANTED\"}\n",
+            "{\"ts\":\"2026-12-01T00:00:02Z\",\"kind\":\"note\",\"action\":\"delivered\"}\n"
+        );
+        fs::create_dir_all(tmp.path().join("mesh/gateway")).unwrap();
+        fs::write(tmp.path().join("mesh/gateway/gateway.jsonl"), rows).unwrap();
+        let events = normalize(tmp.path(), &Cursor::default());
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["directive_sent", "directive_outcome"]);
+        assert_eq!(events[1].payload["reason"], "DIRECTIVE_UNGRANTED");
+        assert_eq!(events[0].src.artifact, "mesh/gateway/gateway.jsonl");
     }
 }

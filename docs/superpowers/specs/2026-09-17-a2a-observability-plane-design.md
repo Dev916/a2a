@@ -122,7 +122,7 @@ it is versioned and additively extensible.
 
 | plane | kinds (initial) | source |
 |-------|-----------------|--------|
-| `mesh` | `feed_entry`, `note`, `deferral`, `link_limit` | `feed.jsonl`, `events.jsonl`, `gateway.jsonl` |
+| `mesh` | `feed_entry`, `note`, `deferral`, `link_limit`, `directive_sent`, `directive_outcome` | `feed.jsonl`, `events.jsonl`, `gateway.jsonl` |
 | `work` | `work_offered`, `work_approved`, `work_released`, `work_done`, `work_failed`, `work_result_empty` | work store transitions in `events.jsonl` / `broker.jsonl` |
 | `worker` | `worker_spawned`, `worker_status`, `worker_awaiting_input`, `worker_answered`, `worker_result`, `worker_interrupted`, `worker_killed`, `worker_budget_exhausted`, `worker_respawned` | `workers/<id>/events.jsonl`, `result.json`, `broker.jsonl` |
 | `presence` | `peer_up`, `peer_down`, `peer_version` | presence + `gateway-health.json` |
@@ -212,6 +212,8 @@ Local HTTP + WS over one home. All endpoints are read-only.
   worktree, turn budget, last result, awaiting-input question if any).
 - `GET /work` · `GET /work/{id}` — mesh work items and their state.
 - `GET /feed?from=<cursor>&limit=` — recent feed slice.
+- `GET /directives?limit=` — retained `directive_sent` / `directive_outcome`
+  events from `mesh/gateway/gateway.jsonl`, oldest first, last N.
 - `GET /healthz` — plane liveness (not agent health).
 
 Content-type `application/json`; WS frames are one Event envelope each.

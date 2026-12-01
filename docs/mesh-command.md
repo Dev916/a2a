@@ -88,6 +88,39 @@ time, directive id, sender, verdict, and refusal reason when present. Keep this
 log when investigating an unexpected instruction, then revoke the sender while
 you verify its enrollment and key ownership.
 
+## Observing directives from the plane
+
+The sender's gateway appends two row kinds to
+`$A2A_HOME/mesh/gateway/gateway.jsonl`, and the observability plane forwards
+both on `WS /stream` as `plane: "mesh"` events whose `kind` is the row kind and
+whose `payload` mirrors the row. The `src.artifact` is
+`mesh/gateway/gateway.jsonl`.
+
+- `directive_sent` is written by `a2a mesh command send`. Fields: `ts`,
+  `kind`, `directive_id`, `from_gateway` (our gateway), `to_gateway` (the
+  target), `class` (`session`), and `preview` (the first non-empty instruction
+  line, capped at 120 characters, or `<redacted>` when it looks like a secret).
+- `directive_outcome` is written when the receiver's correlated outcome note
+  arrives back. Fields: `ts`, `kind`, `directive_id`, `from_gateway` (the
+  receiver that judged it), `to_gateway` (us), `verdict` (`acted`, `failed` or
+  `refused`), and `reason` (for example `DIRECTIVE_UNGRANTED`) and `summary`
+  when present.
+
+For history without replaying the whole stream, the plane serves a read-only
+slice:
+
+```sh
+curl -s -H 'Authorization: Bearer <token>' '127.0.0.1:<port>/directives?limit=20'
+```
+
+`GET /directives?limit=N` returns a JSON array of the retained events of those
+two kinds, oldest first, keeping the last N. Without `limit` it returns all of
+them. A fresh home returns `[]`.
+
+An `acted` verdict means the directive was surfaced to the receiving agent at
+its next turn. It does not mean the work is done; confirm that from the agent
+itself.
+
 ## Deferred actions
 
 The v1 channel cannot wake an idle orchestrator. It delivers only on the next

@@ -115,10 +115,10 @@ const MANAGED_SKILLS: [&str; 3] = ["portable", "techniques", "wordy"];
 /// migration step in the pipeline below.
 const BLOCKED_UNTIL_MIGRATED: [&str; 3] = ["atlassian", "google-workspace", "telegram"];
 
-/// The seventeen checks `doctor` publishes, in report order — the same pin
+/// The eighteen checks `doctor` publishes, in report order — the same pin
 /// `tests/cmd_doctor.rs` holds, restated here because this file asserts the
 /// list mid-pipeline rather than in isolation.
-const CHECK_IDS: [&str; 17] = [
+const CHECK_IDS: [&str; 18] = [
     "codex_present",
     "codex_version",
     "layout_version",
@@ -130,6 +130,7 @@ const CHECK_IDS: [&str; 17] = [
     "codex_home_match",
     "broker_status",
     "gateway_enrollment",
+    "renewal_loop",
     "mesh_hardening",
     "work_awaiting_release",
     "auth_mode",
@@ -672,7 +673,7 @@ fn the_pipeline_syncs_both_kinds_into_one_home_and_converges() {
     assert!(!w.tracks_config(), "git no longer tracks config.toml");
     assert!(w.config().exists(), "`--cached`: the working file survives");
 
-    // (6) `doctor` mid-pipeline: seventeen checks, and the two this phase added
+    // (6) `doctor` mid-pipeline: eighteen checks, and the two this phase added
     //     that a completed pipeline must satisfy.
     let (v, code) = w.doctor();
     let ids: Vec<&str> = v["data"]["checks"]

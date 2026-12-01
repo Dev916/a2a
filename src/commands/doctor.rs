@@ -9,9 +9,9 @@
 //! `fn(&Ctx) -> Check`; the runner maps over it and knows nothing about any
 //! individual check. Phase 2's four (app-server handshake, codex-home
 //! agreement, broker status, auth mode) were appended to that slice and the
-//! runner was not touched. The mesh enrollment, hardening, and held-work checks and Phase 3's three
+//! runner was not touched. The mesh enrollment, renewal-loop, hardening, and held-work checks and Phase 3's three
 //! (context canon, the allowed-roots check, tracked-secret check, sync state)
-//! were appended the same way. Phase 1's six, Phase 2's four, the three mesh checks,
+//! were appended the same way. Phase 1's six, Phase 2's four, the four mesh checks,
 //! Phase 3's three — and it is pinned by a test.
 //!
 //! **Only `fail` is fatal.** `fail` means "a worker spawned right now would
@@ -48,10 +48,11 @@ use crate::config::{self, Config};
 use crate::exec::{self, Liveness};
 use crate::home::{self, A2aHome, LAYOUT_VERSION};
 use crate::mesh::{
-    keys,
+    gateway, keys,
     registry::{
         self, open_registry, Registry, WorkListFilter, WorkStatus,
     },
+    renewal,
     work_exec::{self, WorkPhase},
 };
 use crate::output::{AppError, ExitCode, Outcome};
@@ -155,8 +156,8 @@ pub struct Ctx {
 }
 
 /// The check list, in report order. Append-only across phases: Phase 1's six,
-/// the allowed-roots first-run check, Phase 2's four, the three mesh checks, then
-/// Phase 3's three.
+/// the allowed-roots first-run check, Phase 2's four, the four mesh checks
+/// (`renewal_loop` sits right after `gateway_enrollment`), then Phase 3's three.
 const CHECKS: &[fn(&Ctx) -> Check] = &[
     codex_present,
     codex_version,
@@ -169,6 +170,7 @@ const CHECKS: &[fn(&Ctx) -> Check] = &[
     codex_home_match,
     broker_status,
     gateway_enrollment,
+    renewal_loop,
     mesh_hardening,
     work_awaiting_release,
     auth_mode,
@@ -810,21 +812,219 @@ fn gateway_material_exists(home: &A2aHome) -> bool {
 }
 
 fn gateway_enrollment_verdict(ctx: &Ctx) -> Result<Check, AppError> {
+    const ID: &str = "gateway_enrollment";
     let gateway_id = keys::gateway_id(&ctx.home)?;
     let pubkey_b64 = keys::gateway_public_key_b64(&ctx.home)?;
     let clock = FixedClock(ctx.now);
-    let claims = keys::verify_gateway_token(&ctx.home, &gateway_id, &pubkey_b64, &clock)?;
+    let claims = match keys::verify_gateway_token(&ctx.home, &gateway_id, &pubkey_b64, &clock) {
+        Ok(claims) => claims,
+        Err(err) if err.code == "GATEWAY_TOKEN_EXPIRED" => {
+            // Only the clock failed: the signature still verifies, so the
+            // expiry is a fact worth naming. Anything else keeps today's warn.
+            let Some(exp) = expired_token_exp(&ctx.home) else {
+                return Err(err);
+            };
+            let mut detail = format!(
+                "token_expired: gateway token for gateway {gateway_id} expired at {} (days_remaining={})",
+                rfc3339_or_raw(exp),
+                renewal::days_remaining(exp, ctx.now),
+            );
+            if gateway::is_running(&ctx.home) {
+                detail.push_str(" — the gateway is running degraded");
+            }
+            return Ok(Check::warn(ID, detail).remedy(token_renew_remedy(ctx, &gateway_id)));
+        }
+        Err(err) => return Err(err),
+    };
+    let days = renewal::days_remaining(claims.exp, ctx.now);
+    let window = i64::try_from(ctx.cfg.mesh.gateway.token_renew_days).unwrap_or(i64::MAX);
+    if window > 0 && days <= window {
+        return Ok(Check::warn(
+            ID,
+            format!(
+                "token_expiring: gateway token for fleet {} gateway {} expires in {days} days at {} (days_remaining={days}, token_renew_days={window})",
+                claims.fleet_id,
+                claims.gateway_id,
+                rfc3339_or_raw(claims.exp),
+            ),
+        )
+        .remedy(token_renew_remedy(ctx, &gateway_id)));
+    }
     Ok(Check::ok(
-        "gateway_enrollment",
+        ID,
         format!(
             "gateway token verifies for fleet {} gateway {} until {}",
             claims.fleet_id,
             claims.gateway_id,
-            DateTime::from_timestamp(claims.exp, 0)
-                .map(|t| t.to_rfc3339())
-                .unwrap_or_else(|| claims.exp.to_string())
+            rfc3339_or_raw(claims.exp)
         ),
     ))
+}
+
+/// The `exp` of the local token when its signature verifies against a held
+/// root, whatever the clock says.
+fn expired_token_exp(home: &A2aHome) -> Option<i64> {
+    let token = keys::gateway_token(home).ok()?;
+    let roots = keys::RootSet::load(home).ok()?;
+    let (claims, _issuer) = keys::verify_token_no_clock(token.trim(), &roots).ok()?;
+    Some(claims.exp)
+}
+
+/// A root renews itself; a member waits for (or asks) its root.
+fn token_renew_remedy(ctx: &Ctx, gateway_id: &str) -> String {
+    if renewal::is_root_home(&ctx.home) {
+        "a2a mesh gateway renew".to_string()
+    } else {
+        format!(
+            "the fleet root renews this automatically; if it has not landed in a day, ask the root to run `a2a mesh fleet renew {gateway_id}`"
+        )
+    }
+}
+
+fn rfc3339_or_raw(ts: i64) -> String {
+    DateTime::from_timestamp(ts, 0)
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+/// How long a renewal may sit sent-but-not-installed before doctor says so.
+const RENEWAL_INSTALL_GRACE_HOURS: i64 = 48;
+
+/// Root only: a renewal the ledger says was sent more than 48 h ago whose
+/// registry row still carries an older token `exp` was never installed. Every
+/// failure to read the ledger or the registry is "ok — skipped": this check
+/// never decides doctor's exit.
+fn renewal_loop(ctx: &Ctx) -> Check {
+    const ID: &str = "renewal_loop";
+    if !renewal::is_root_home(&ctx.home) {
+        return Check::ok(ID, "not a fleet root — skipped");
+    }
+    let entries = renewal_ledger_entries(&ctx.home);
+    if entries.is_empty() {
+        return Check::ok(ID, "no renewals in the ledger");
+    }
+    let overdue = entries
+        .into_iter()
+        .filter(|entry| {
+            ctx.now.signed_duration_since(entry.sent_at)
+                > chrono::Duration::hours(RENEWAL_INSTALL_GRACE_HOURS)
+        })
+        .collect::<Vec<_>>();
+    if overdue.is_empty() {
+        return Check::ok(
+            ID,
+            format!("no renewal sent more than {RENEWAL_INSTALL_GRACE_HOURS} h ago is outstanding"),
+        );
+    }
+    let Some(row_exps) = registry_row_token_exps(ctx) else {
+        return Check::ok(ID, "registry unreadable — skipped");
+    };
+    let stuck = overdue
+        .iter()
+        .filter(|entry| {
+            row_exps
+                .get(&entry.gateway_id)
+                .is_some_and(|row_exp| *row_exp < entry.exp)
+        })
+        .collect::<Vec<_>>();
+    if stuck.is_empty() {
+        let rowless = overdue
+            .iter()
+            .filter(|entry| !row_exps.contains_key(&entry.gateway_id))
+            .map(|entry| entry.gateway_id.as_str())
+            .collect::<Vec<_>>();
+        let mut detail = format!(
+            "no renewal sent more than {RENEWAL_INSTALL_GRACE_HOURS} h ago is stuck uninstalled"
+        );
+        if !rowless.is_empty() {
+            detail.push_str(&format!(
+                "; not checked (no registry row token): [{}]",
+                rowless.join(",")
+            ));
+        }
+        return Check::ok(ID, detail);
+    }
+    let detail = stuck
+        .iter()
+        .map(|entry| {
+            format!(
+                "renewal for gateway {} sent {} h ago was never installed (row token exp {}, renewal exp {})",
+                entry.gateway_id,
+                ctx.now.signed_duration_since(entry.sent_at).num_hours(),
+                rfc3339_or_raw(row_exps[&entry.gateway_id]),
+                rfc3339_or_raw(entry.exp),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let remedy = stuck
+        .iter()
+        .map(|entry| format!("a2a mesh fleet renew {} --out <file>", entry.gateway_id))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Check::warn(ID, detail).remedy(remedy)
+}
+
+/// Every readable `mesh/renewals/<gateway_id>.json` entry, in id order.
+fn renewal_ledger_entries(home: &A2aHome) -> Vec<renewal::RenewalLedgerEntry> {
+    let dir = home.root().join("mesh").join("renewals");
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".json").map(str::to_string)
+        })
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.iter()
+        .filter_map(|id| renewal::ledger_load(home, id))
+        .collect()
+}
+
+/// Each registry row's token `exp` (unverified: only the date is compared),
+/// keyed by gateway id. `None` = no registry or unreadable registry.
+fn registry_row_token_exps(ctx: &Ctx) -> Option<std::collections::BTreeMap<String, i64>> {
+    if !registry::registry_env_path(&ctx.home).exists() {
+        return None;
+    }
+    let url = registry::read_registry_env(&ctx.home).ok()?;
+    // A `file:` registry that does not exist is unreadable; opening it would
+    // create it, and doctor does not create registries.
+    if let Some(path) = url
+        .strip_prefix("file://")
+        .or_else(|| url.strip_prefix("file:"))
+    {
+        if !Path::new(path).is_dir() {
+            return None;
+        }
+    }
+    let roots = keys::RootSet::load(&ctx.home).ok()?;
+    let fleet_id = keys::fleet_id(&ctx.home).ok()?;
+    // Runtime FIRST, then the registry inside `block_on` (a2a-qyi): an sqlx
+    // pool built outside a Tokio context panics.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let rows = runtime
+        .block_on(async {
+            let registry = open_registry(&url, roots, fleet_id)?;
+            registry.discover().await
+        })
+        .ok()?;
+    Some(
+        rows.into_iter()
+            .filter_map(|(row, _verdict)| {
+                let exp = keys::unverified_claims(row.row_token.as_deref()?.trim())
+                    .ok()?
+                    .exp;
+                Some((row.gateway_id, exp))
+            })
+            .collect(),
+    )
 }
 
 fn mesh_hardening(ctx: &Ctx) -> Check {
@@ -1485,14 +1685,14 @@ mod tests {
     use crate::sync::manifest::DriftSummary;
 
     #[test]
-    fn the_check_list_is_exactly_seventeen_named_checks() {
+    fn the_check_list_is_exactly_eighteen_named_checks() {
         // The list is the contract `doctor --json` publishes; a phase that adds
         // a check adds it here and to the acceptance test in the same commit.
         // Six in Phase 1, the allowed-roots check, four in Phase 2, the mesh
-        // enrollment, hardening, and held-work checks, and three in Phase 3 — the ids and their order are
+        // enrollment, renewal-loop, hardening, and held-work checks, and three in Phase 3 — the ids and their order are
         // pinned end-to-end by
         // `tests/cmd_doctor.rs`.
-        assert_eq!(CHECKS.len(), 17);
+        assert_eq!(CHECKS.len(), 18);
     }
 
     #[test]

@@ -10,11 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The seventeen checks, in report order: Phase 1's six (unchanged ids,
-/// unchanged order), then Phase 2's four, the three mesh checks, and Phase 3's
-/// three. This list IS the contract `doctor --json` publishes — a phase that
+/// The eighteen checks, in report order: Phase 1's six (unchanged ids,
+/// unchanged order), then Phase 2's four, the mesh checks (enrollment, the
+/// token renewal loop, hardening, held work), and Phase 3's three. This list IS the contract `doctor --json` publishes — a phase that
 /// adds a check adds it here in the same commit.
-const CHECK_IDS: [&str; 17] = [
+const CHECK_IDS: [&str; 18] = [
     "codex_present",
     "codex_version",
     "layout_version",
@@ -26,6 +26,7 @@ const CHECK_IDS: [&str; 17] = [
     "codex_home_match",
     "broker_status",
     "gateway_enrollment",
+    "renewal_loop",
     "mesh_hardening",
     "work_awaiting_release",
     "auth_mode",
@@ -68,7 +69,7 @@ fn detail(v: &serde_json::Value, id: &str) -> String {
 }
 
 #[test]
-fn all_ok_with_stub_exits_zero_and_lists_seventeen_checks() {
+fn all_ok_with_stub_exits_zero_and_lists_eighteen_checks() {
     let tmp = tempfile::tempdir().unwrap();
     let (v, code) = checks(&tmp.path().join("h"), tmp.path(), |_| {});
     assert_eq!(code, 0);
@@ -99,6 +100,7 @@ fn all_ok_with_stub_exits_zero_and_lists_seventeen_checks() {
     // no auth.json under the temp CODEX_HOME
     assert_eq!(check(&v, "gateway_enrollment")["status"], "ok");
     assert!(detail(&v, "gateway_enrollment").contains("no mesh gateway material"));
+    assert_eq!(check(&v, "renewal_loop")["status"], "ok");
     assert_eq!(check(&v, "mesh_hardening")["status"], "ok");
     assert!(detail(&v, "mesh_hardening").contains("no mesh gateway material"));
     assert_eq!(check(&v, "work_awaiting_release")["status"], "ok");
@@ -797,4 +799,239 @@ fn a_corrupt_manifest_warns_in_sync_state_and_names_the_path() {
         check(&v, "sync_state")["remedy"],
         "move sync-manifest.json aside and re-run the sync — a2a will only re-adopt what it can prove it wrote"
     );
+}
+
+// ---- Gateway token renewal (a2a-edo): expiring/expired warnings, renewal_loop.
+//
+// Tokens "inside the window" are minted with a PAST clock (61 days ago → 29
+// days left, 91 days ago → expired), never a future one.
+
+use a2a::home::A2aHome;
+use a2a::mesh::keys::{self, TestClock};
+use a2a::mesh::renewal::{self, RenewalLedgerEntry};
+
+/// Mint `joiner`'s token on `root` as of `age_days` ago and install it.
+fn enroll_aged(root: &A2aHome, joiner: &A2aHome, age_days: i64) -> keys::TokenClaims {
+    let clock = TestClock::new(Utc::now() - chrono::Duration::days(age_days));
+    let identity = keys::gateway_identity(joiner, false).unwrap();
+    let token = keys::enroll_gateway_token(
+        root,
+        &identity.gateway_id,
+        &keys::gateway_public_key_b64(joiner).unwrap(),
+        &clock,
+    )
+    .unwrap();
+    keys::install_gateway_token(joiner, &token, &clock).unwrap()
+}
+
+/// A fleet root home whose own gateway token was minted `age_days` ago.
+fn aged_root(tmp: &Path, age_days: i64) -> (std::path::PathBuf, A2aHome, keys::TokenClaims) {
+    let path = tmp.join("root");
+    let home = A2aHome::resolve(Some(&path)).unwrap();
+    keys::fleet_init(&home).unwrap();
+    let claims = enroll_aged(&home, &home, age_days);
+    (path, home, claims)
+}
+
+/// A member home (root.pub only, no root key) enrolled by `root` `age_days` ago.
+fn aged_member(
+    tmp: &Path,
+    root: &A2aHome,
+    age_days: i64,
+) -> (std::path::PathBuf, A2aHome, keys::TokenClaims) {
+    let path = tmp.join("member");
+    let home = A2aHome::resolve(Some(&path)).unwrap();
+    std::fs::create_dir_all(home.root().join("mesh/fleet")).unwrap();
+    std::fs::copy(
+        root.root().join("mesh/fleet/root.pub"),
+        home.root().join("mesh/fleet/root.pub"),
+    )
+    .unwrap();
+    let claims = enroll_aged(root, &home, age_days);
+    (path, home, claims)
+}
+
+fn member_remedy(gateway_id: &str) -> String {
+    format!(
+        "the fleet root renews this automatically; if it has not landed in a day, ask the root to run `a2a mesh fleet renew {gateway_id}`"
+    )
+}
+
+#[test]
+fn gateway_enrollment_is_ok_outside_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, _home, _claims) = aged_root(tmp.path(), 0);
+    let (v, code) = checks(&path, tmp.path(), |_| {});
+    assert_eq!(code, 0);
+    let c = check(&v, "gateway_enrollment");
+    assert_eq!(c["status"], "ok", "{c}");
+    assert!(detail(&v, "gateway_enrollment").contains("gateway token verifies"));
+}
+
+#[test]
+fn gateway_enrollment_warns_token_expiring_on_a_root_with_the_renew_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (path, _home, _claims) = aged_root(tmp.path(), 61);
+    let (v, code) = checks(&path, tmp.path(), |_| {});
+    assert_eq!(code, 0, "an expiring token is a warning, never fatal");
+    let c = check(&v, "gateway_enrollment");
+    assert_eq!(c["status"], "warn", "{c}");
+    let d = detail(&v, "gateway_enrollment");
+    assert!(d.starts_with("token_expiring:"), "{d}");
+    assert!(d.contains("29"), "days_remaining is carried: {d}");
+    assert_eq!(c["remedy"], "a2a mesh gateway renew", "{c}");
+}
+
+#[test]
+fn gateway_enrollment_warns_token_expiring_on_a_member_with_the_root_side_remedy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_root_path, root, _) = aged_root(tmp.path(), 0);
+    let (path, _member, claims) = aged_member(tmp.path(), &root, 61);
+    let (v, code) = checks(&path, tmp.path(), |_| {});
+    assert_eq!(code, 0);
+    let c = check(&v, "gateway_enrollment");
+    assert_eq!(c["status"], "warn", "{c}");
+    let d = detail(&v, "gateway_enrollment");
+    assert!(d.starts_with("token_expiring:"), "{d}");
+    assert!(d.contains("29"), "{d}");
+    assert_eq!(c["remedy"], member_remedy(&claims.gateway_id).as_str(), "{c}");
+}
+
+#[test]
+fn gateway_enrollment_warns_token_expired() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_path, root, _) = aged_root(tmp.path(), 91);
+    let (v, code) = checks(&root_path, tmp.path(), |_| {});
+    assert_eq!(code, 0, "an expired token is a warning, never fatal");
+    let c = check(&v, "gateway_enrollment");
+    assert_eq!(c["status"], "warn", "{c}");
+    let d = detail(&v, "gateway_enrollment");
+    assert!(d.starts_with("token_expired:"), "{d}");
+    assert!(
+        !d.contains("running degraded"),
+        "no daemon running → no degraded sentence: {d}"
+    );
+    assert_eq!(c["remedy"], "a2a mesh gateway renew", "{c}");
+
+    let (member_path, _member, claims) = aged_member(tmp.path(), &root, 91);
+    let (v, code) = checks(&member_path, tmp.path(), |_| {});
+    assert_eq!(code, 0);
+    let c = check(&v, "gateway_enrollment");
+    assert_eq!(c["status"], "warn", "{c}");
+    let d = detail(&v, "gateway_enrollment");
+    assert!(d.starts_with("token_expired:"), "{d}");
+    assert!(!d.contains("running degraded"), "{d}");
+    assert_eq!(c["remedy"], member_remedy(&claims.gateway_id).as_str(), "{c}");
+}
+
+#[test]
+fn renewal_loop_is_ok_with_no_ledger_and_on_a_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_path, root, _) = aged_root(tmp.path(), 0);
+    let (v, code) = checks(&root_path, tmp.path(), |_| {});
+    assert_eq!(code, 0);
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "ok", "{c}");
+
+    let (member_path, _member, _) = aged_member(tmp.path(), &root, 0);
+    let (v, code) = checks(&member_path, tmp.path(), |_| {});
+    assert_eq!(code, 0);
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "ok", "{c}");
+    assert_eq!(detail(&v, "renewal_loop"), "not a fleet root — skipped");
+}
+
+/// A root, a member whose registry row carries its current token, and a
+/// `file:` registry the root reads. Returns the member's row token claims.
+fn renewal_loop_fleet(
+    tmp: &Path,
+) -> (std::path::PathBuf, A2aHome, keys::TokenClaims) {
+    let (root_path, root, _) = aged_root(tmp, 0);
+    let (_member_path, member, claims) = aged_member(tmp, &root, 61);
+    let registry_path = tmp.join("registry");
+    let registry = FileRegistry::new(&registry_path);
+    registry.init_schema().unwrap();
+    write_registry_env(&root, &format!("file:{}", registry_path.display())).unwrap();
+    let now = Utc::now();
+    let row = a2a::mesh::registry::GatewayRow {
+        fleet_id: keys::fleet_id(&root).unwrap(),
+        gateway_id: claims.gateway_id.clone(),
+        owner: TEST_OWNER.to_string(),
+        endpoint_url: None,
+        pubkey_fpr: keys::gateway_public_key_fingerprint(&member).unwrap(),
+        cert_fpr: None,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        created_at: now,
+        last_heartbeat: now,
+        revoked_at: None,
+        schema_version: REGISTRY_SCHEMA_VERSION,
+        row_msg: None,
+        row_token: Some(keys::gateway_token(&member).unwrap()),
+        row_sig: None,
+        signed_at: None,
+        revocation: None,
+    };
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(registry.upsert_self(row))
+        .unwrap();
+    (root_path, root, claims)
+}
+
+fn write_ledger(root: &A2aHome, gateway_id: &str, exp: i64, sent_hours_ago: i64) {
+    renewal::ledger_save(
+        root,
+        &RenewalLedgerEntry {
+            gateway_id: gateway_id.to_string(),
+            exp,
+            issued_at: exp - 90 * 86_400,
+            sent_at: Utc::now() - chrono::Duration::hours(sent_hours_ago),
+            delivered_at: None,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn renewal_loop_warns_when_a_renewal_sent_over_48h_ago_was_never_installed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_path, root, row_claims) = renewal_loop_fleet(tmp.path());
+    let gw = row_claims.gateway_id.clone();
+    let renewed_exp = row_claims.exp + 61 * 86_400;
+
+    write_ledger(&root, &gw, renewed_exp, 49);
+    let (v, code) = checks(&root_path, tmp.path(), |_| {});
+    assert_eq!(code, 0, "renewal_loop is never fatal");
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "warn", "{c}");
+    assert!(detail(&v, "renewal_loop").contains(&gw), "{c}");
+    assert_eq!(
+        c["remedy"],
+        format!("a2a mesh fleet renew {gw} --out <file>").as_str(),
+        "{c}"
+    );
+
+    write_ledger(&root, &gw, renewed_exp, 47);
+    let (v, _) = checks(&root_path, tmp.path(), |_| {});
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "ok", "inside 48 h is still in flight: {c}");
+
+    write_ledger(&root, &gw, row_claims.exp, 49);
+    let (v, _) = checks(&root_path, tmp.path(), |_| {});
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "ok", "the row already carries the ledger exp: {c}");
+}
+
+#[test]
+fn renewal_loop_is_ok_when_the_registry_is_unreachable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_path, root, row_claims) = renewal_loop_fleet(tmp.path());
+    let missing = tmp.path().join("no-such-registry");
+    write_registry_env(&root, &format!("file:{}", missing.display())).unwrap();
+    write_ledger(&root, &row_claims.gateway_id, row_claims.exp + 86_400, 49);
+    let (v, code) = checks(&root_path, tmp.path(), |_| {});
+    assert_eq!(code, 0, "doctor never fails on renewal_loop");
+    let c = check(&v, "renewal_loop");
+    assert_eq!(c["status"], "ok", "{c}");
+    assert_eq!(detail(&v, "renewal_loop"), "registry unreadable — skipped");
 }

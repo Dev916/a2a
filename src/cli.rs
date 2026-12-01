@@ -743,6 +743,16 @@ pub enum MeshFleetCmd {
         #[arg(long)]
         allow_empty: bool,
     },
+    /// Renew a member gateway's enrollment token now and send it over the mesh; root only
+    Renew {
+        gateway_id: String,
+        /// Emit the renewal as JSON
+        #[arg(long)]
+        json: bool,
+        /// Also write the renewed token to FILE (mode 0600) for a manual install
+        #[arg(long, value_name = "FILE")]
+        out: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -780,6 +790,12 @@ pub enum MeshGatewayCmd {
     },
     /// Re-sign and republish this gateway's registry row
     Resign,
+    /// Renew this fleet root's own gateway token now, regardless of the window
+    Renew {
+        /// Emit the renewal as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

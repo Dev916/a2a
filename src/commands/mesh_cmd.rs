@@ -714,11 +714,12 @@ fn run_fleet(
             if json_mode || *json {
                 let data = rows
                     .iter()
-                    .map(|row| fleet_row_json(row, now, &marks, &verify_cfg, &conflicts))
+                    .map(|row| fleet_row_json(home, row, now, &marks, &verify_cfg, &conflicts))
                     .collect::<Vec<_>>();
                 return Ok(Outcome::from(json!({ "rows": data })));
             }
             Ok(Outcome::from(Value::String(human_fleet_rows(
+                home,
                 &rows,
                 now,
                 &marks,
@@ -1072,20 +1073,76 @@ fn run_fleet(
             if json_mode {
                 let data = rows
                     .iter()
-                    .map(|row| fleet_row_json(row, now, &marks, &verify_cfg, &conflicts))
+                    .map(|row| fleet_row_json(home, row, now, &marks, &verify_cfg, &conflicts))
                     .collect::<Vec<_>>();
                 return Ok(Outcome::from(json!({
                     "fleet_id": fleet_id,
                     "rows": data,
                 })));
             }
-            let rendered = human_fleet_rows(&rows, now, &marks, &verify_cfg, &conflicts);
+            let rendered = human_fleet_rows(home, &rows, now, &marks, &verify_cfg, &conflicts);
             let summary = format!("fleet={fleet_id} rows={}", rows.len());
             Ok(Outcome::from(Value::String(if rendered.is_empty() {
                 summary
             } else {
                 format!("{rendered}\n{summary}")
             })))
+        }
+        MeshFleetCmd::Renew {
+            gateway_id,
+            json,
+            out,
+        } => {
+            require_fleet_root_key(home)?;
+            let url = read_registry_env(home)?;
+            let rows = rt.block_on(async {
+                let registry = open_fleet_registry(home, &url, Utc::now())?;
+                registry.discover().await
+            })?;
+            let Some((row, verdict)) = rows
+                .into_iter()
+                .find(|(row, _verdict)| row.gateway_id == *gateway_id)
+            else {
+                return Err(renewal_not_eligible(gateway_id, "unknown_gateway"));
+            };
+            let self_gateway = crate::mesh::keys::gateway_identity(home, false)?.gateway_id;
+            let mut token = String::new();
+            let renewed = crate::mesh::renewal::renew_member(
+                home,
+                cfg,
+                &self_gateway,
+                &row,
+                verdict,
+                &crate::mesh::keys::SystemClock,
+                true,
+                Some(&mut token),
+            )?;
+            let exp = match renewed {
+                crate::mesh::renewal::MemberRenewal::Sent { exp } => exp,
+                crate::mesh::renewal::MemberRenewal::Skipped(reason) => {
+                    return Err(renewal_not_eligible(gateway_id, reason));
+                }
+            };
+            if let Some(out) = out {
+                write_file_0600(Path::new(out), &(token + "\n"))?;
+            }
+            let expires_at = exp_rfc3339(exp);
+            if json_mode || *json {
+                return Ok(Outcome::from(json!({
+                    "sent": true,
+                    "gateway_id": gateway_id,
+                    "exp": exp,
+                    "expires_at": expires_at,
+                    "token_path": out,
+                })));
+            }
+            let out_suffix = out
+                .as_deref()
+                .map(|out| format!("; wrote {out}"))
+                .unwrap_or_default();
+            Ok(Outcome::from(Value::String(format!(
+                "sent token renewal to {gateway_id}; expires {expires_at}{out_suffix}"
+            ))))
         }
         MeshFleetCmd::HardeningStatus { json } => {
             let url = read_registry_env(home)?;
@@ -1435,6 +1492,53 @@ fn run_gateway(
                 "reminder": reminder,
             })))
         }
+        MeshGatewayCmd::Renew { json } => {
+            let renewal = renew_self_now(home, cfg, &crate::mesh::keys::SystemClock)?;
+            let claims = &renewal.claims;
+            let resigned = if renewal.renewed && registry_env_path(home).exists() {
+                match resign_gateway_row(home, cfg) {
+                    Ok(resigned) => Some(resigned),
+                    Err(err) => {
+                        eprintln!(
+                            "a2a: warning: token installed, but the registry row was not re-signed: {}: {} (the gateway re-signs it on its next tick; or run `a2a mesh gateway resign`)",
+                            err.code, err.message
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let expires_at = exp_rfc3339(claims.exp);
+            let message = (!renewal.renewed).then(|| {
+                format!(
+                    "gateway token for {} was minted this second and is already the newest; not renewed",
+                    claims.gateway_id
+                )
+            });
+            if json_mode || *json {
+                let mut data = json!({
+                    "renewed": renewal.renewed,
+                    "gateway_id": claims.gateway_id,
+                    "exp": claims.exp,
+                    "expires_at": expires_at,
+                    "signed_at": resigned.as_ref().map(|row| row.signed_at),
+                });
+                if let Some(message) = &message {
+                    data["message"] = json!(message);
+                }
+                return Ok(Outcome::from(data));
+            }
+            if let Some(message) = message {
+                return Ok(Outcome::from(Value::String(format!(
+                    "{message}; expires {expires_at}"
+                ))));
+            }
+            Ok(Outcome::from(Value::String(format!(
+                "renewed gateway token for {}; expires {expires_at}",
+                claims.gateway_id
+            ))))
+        }
         MeshGatewayCmd::Resign => {
             let resigned = resign_gateway_row(home, cfg)?;
             Ok(Outcome::from(json!({
@@ -1444,6 +1548,111 @@ fn run_gateway(
             })))
         }
     }
+}
+
+/// What `a2a mesh gateway renew` did on a root home.
+#[derive(Debug)]
+pub struct SelfRenewNow {
+    /// The token now on disk.
+    pub claims: crate::mesh::keys::TokenClaims,
+    /// False only when the current token was minted in this same second: a
+    /// fresh mint would carry the same `exp`, and the guarded install refuses
+    /// anything not strictly newer. The current token is then already the
+    /// newest one this clock can produce.
+    pub renewed: bool,
+}
+
+/// `a2a mesh gateway renew`: on a root home, mint and install a fresh token for
+/// this gateway now, regardless of the renewal window (and of
+/// `token_renew_days = 0`). A member home is refused with `GATEWAY_NOT_ROOT`.
+pub fn renew_self_now(
+    home: &A2aHome,
+    cfg: &Config,
+    clock: &dyn crate::mesh::keys::Clock,
+) -> Result<SelfRenewNow, AppError> {
+    if !crate::mesh::renewal::is_root_home(home) {
+        return Err(gateway_not_root(home));
+    }
+    match crate::mesh::renewal::self_renew(home, cfg, clock, true) {
+        Ok(Some(claims)) => Ok(SelfRenewNow {
+            claims,
+            renewed: true,
+        }),
+        Ok(None) => Err(AppError::new(
+            "INTERNAL",
+            ExitCode::Internal,
+            "forced self-renew on a root home renewed nothing",
+        )),
+        Err(err) if err.code == "TOKEN_NOT_NEWER" => {
+            let identity = crate::mesh::keys::gateway_identity(home, false)?;
+            let pubkey_b64 = crate::mesh::keys::gateway_public_key_b64(home)?;
+            match crate::mesh::keys::verify_gateway_token(
+                home,
+                &identity.gateway_id,
+                &pubkey_b64,
+                clock,
+            ) {
+                Ok(current) if current.issued_at >= clock.now().timestamp() => Ok(SelfRenewNow {
+                    claims: current,
+                    renewed: false,
+                }),
+                _ => Err(err),
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn gateway_not_root(home: &A2aHome) -> AppError {
+    let gateway_id = home
+        .root()
+        .join("mesh")
+        .join("gateway")
+        .join("gw.key")
+        .exists()
+        .then(|| crate::mesh::keys::gateway_identity(home, false).ok())
+        .flatten()
+        .map(|identity| identity.gateway_id)
+        .unwrap_or_else(|| "<your-gateway-id>".to_string());
+    AppError::new(
+        "GATEWAY_NOT_ROOT",
+        ExitCode::Usage,
+        "only the fleet root (the home holding mesh/fleet/root.key) can mint gateway tokens; this home is a member",
+    )
+    .remedy(format!(
+        "the fleet root renews members automatically inside the window; for an immediate renewal ask the root to run `a2a mesh fleet renew {gateway_id}`"
+    ))
+}
+
+fn renewal_not_eligible(gateway_id: &str, reason: &str) -> AppError {
+    let why = match reason {
+        "unknown_gateway" => "the registry has no row for this gateway id",
+        "self" => "this is the fleet root's own gateway",
+        "revoked" => "the gateway is revoked",
+        "not_valid_signed" => "its registry row is not validly signed (a legacy or tampered row)",
+        "stale" => "its registry row has no recent heartbeat",
+        "token_unverifiable" => "its registry row token does not verify against a held fleet root",
+        _ => "it is not due",
+    };
+    let err = AppError::new(
+        "RENEWAL_NOT_ELIGIBLE",
+        ExitCode::Precondition,
+        format!("gateway {gateway_id} is not eligible for renewal: {reason} ({why})"),
+    );
+    match reason {
+        "self" => err.remedy("renew the root's own token with `a2a mesh gateway renew`"),
+        "unknown_gateway" => err.remedy("check the id with `a2a mesh fleet ls`"),
+        "not_valid_signed" | "stale" | "token_unverifiable" => err.remedy(format!(
+            "renew by hand: get the member's pubkey from `a2a mesh gateway identity` on that machine, run `a2a mesh fleet enroll --gateway-id {gateway_id} --pubkey <b64> --out <file>`, copy the file there and run `a2a mesh gateway install-token --file <file>`"
+        )),
+        _ => err,
+    }
+}
+
+fn exp_rfc3339(exp: i64) -> String {
+    DateTime::from_timestamp(exp, 0)
+        .map(|at| at.to_rfc3339_opts(SecondsFormat::Secs, true))
+        .unwrap_or_else(|| exp.to_string())
 }
 
 struct GatewayResignResult {
@@ -1683,6 +1892,7 @@ fn statement_terminators(sql: &str) -> usize {
 }
 
 fn fleet_row_json(
+    home: &A2aHome,
     row_and_verdict: &(GatewayRow, RowVerdict),
     now: chrono::DateTime<Utc>,
     marks: &RowMarkStore,
@@ -1776,10 +1986,48 @@ fn fleet_row_json(
         "token_expiry_warning": token_expiry_warning,
         "schema_version": row.schema_version,
         "staleness": state,
+        "renewal": fleet_renewal_json(home, row, token_claims.as_ref()),
+    })
+}
+
+/// The root's renewal ledger entry for this row: `null` when the root never
+/// minted a renewal for it, `"installed"` once the row carries a token with the
+/// ledger's `exp`, `"sent"` before that.
+fn fleet_renewal_json(
+    home: &A2aHome,
+    row: &GatewayRow,
+    row_claims: Option<&crate::mesh::keys::TokenClaims>,
+) -> Value {
+    // The id comes from the registry: never let it name a path.
+    let safe_id = !row.gateway_id.is_empty()
+        && row.gateway_id.len() <= 64
+        && row
+            .gateway_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    let Some(entry) = safe_id
+        .then(|| crate::mesh::renewal::ledger_load(home, &row.gateway_id))
+        .flatten()
+    else {
+        return Value::Null;
+    };
+    let installed = row_claims.is_some_and(|claims| claims.exp == entry.exp);
+    let on = if installed {
+        entry.delivered_at.or(row.signed_at).unwrap_or(entry.sent_at)
+    } else {
+        entry.sent_at
+    };
+    json!({
+        "state": if installed { "installed" } else { "sent" },
+        "exp": entry.exp,
+        "sent_at": entry.sent_at,
+        "delivered_at": entry.delivered_at,
+        "on": on.format("%Y-%m-%d").to_string(),
     })
 }
 
 fn human_fleet_rows(
+    home: &A2aHome,
     rows: &[(GatewayRow, RowVerdict)],
     now: chrono::DateTime<Utc>,
     marks: &RowMarkStore,
@@ -1788,7 +2036,7 @@ fn human_fleet_rows(
 ) -> String {
     rows.iter()
         .map(|row| {
-            let row = fleet_row_json(row, now, marks, verify_cfg, conflicts);
+            let row = fleet_row_json(home, row, now, marks, verify_cfg, conflicts);
             let flags = row["flags"]
                 .as_array()
                 .map(|flags| {
@@ -1805,7 +2053,7 @@ fn human_fleet_rows(
                 format!(" [{flags}]")
             };
             let mut lines = vec![format!(
-                "{}{} gateway={} state={} endpoint={} owner={} version={} cert_fpr={} token_expires_at={} days_remaining={}",
+                "{}{} gateway={} state={} endpoint={} owner={} version={} cert_fpr={} token_expires_at={} days_remaining={} renewal={}",
                 row["verdict"].as_str().unwrap_or("UNKNOWN"),
                 flags,
                 row["gateway_id"].as_str().unwrap_or(""),
@@ -1820,6 +2068,10 @@ fn human_fleet_rows(
                     .map(|days| days.to_string())
                     .as_deref()
                     .unwrap_or("unknown"),
+                match (row["renewal"]["state"].as_str(), row["renewal"]["on"].as_str()) {
+                    (Some(state), Some(on)) => format!("{state} {on}"),
+                    _ => "\u{2014}".to_string(),
+                },
             )];
             if let Some(remedy) = row["verdict_remedy"].as_str() {
                 lines.push(format!(

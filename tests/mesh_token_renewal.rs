@@ -864,3 +864,293 @@ fn one_bad_row_does_not_stop_the_pass() {
     assert!(spooled_renewals(&fleet.root, "gw-bad-row").is_empty());
     assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1);
 }
+
+// ---- CLI: gateway renew, fleet renew, fleet ls renewal (Task 7) ------------
+
+use a2a::mesh::registry::{write_registry_env, FileRegistry, Registry};
+use predicates::prelude::*;
+use std::os::unix::fs::PermissionsExt;
+
+fn cli(home: &A2aHome) -> assert_cmd::Command {
+    let mut command = assert_cmd::Command::cargo_bin("a2a").unwrap();
+    command
+        .arg("--home")
+        .arg(home.root())
+        .env_remove("A2A_HOME")
+        .env_remove("DATABASE_URL")
+        .env("A2A_BROKER_DISABLE", "1");
+    command
+}
+
+fn cli_json(home: &A2aHome, args: &[&str]) -> (i32, serde_json::Value, String) {
+    let output = cli(home).arg("--json").args(args).output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("stdout is one JSON object ({e}): {stdout}\nstderr: {stderr}"));
+    (output.status.code().unwrap(), value, stderr)
+}
+
+fn write_config(home: &A2aHome, toml: &str) {
+    fs::write(home.root().join("config.toml"), toml).unwrap();
+}
+
+#[test]
+fn gateway_renew_on_a_root_mints_and_installs_now() {
+    let fleet = fleet();
+    // A token with a full 90 days left (minted a minute ago, never in the future).
+    let old = enroll_at(
+        &fleet.root,
+        &fleet.root,
+        &TestClock::new(Utc::now() - Duration::seconds(60)),
+    );
+    let (code, out, stderr) = cli_json(&fleet.root, &["mesh", "gateway", "renew"]);
+    assert_eq!(code, 0, "{out}\n{stderr}");
+    assert_eq!(out["command"], "mesh gateway renew");
+    let data = &out["data"];
+    assert_eq!(data["renewed"], true, "{data}");
+    assert_eq!(data["gateway_id"], old.gateway_id.as_str());
+    let exp = data["exp"].as_i64().unwrap();
+    assert!(exp > old.exp, "{data}");
+    assert!(data["expires_at"].as_str().unwrap().starts_with(
+        &chrono::DateTime::from_timestamp(exp, 0).unwrap().format("%Y-%m-%d").to_string()
+    ));
+    assert!(data["signed_at"].is_null(), "no registry.env -> no re-sign: {data}");
+    let on_disk = keys::verify_gateway_token(
+        &fleet.root,
+        &old.gateway_id,
+        &keys::gateway_public_key_b64(&fleet.root).unwrap(),
+        &SystemClock,
+    )
+    .unwrap();
+    assert_eq!(on_disk.exp, exp);
+    assert_eq!(on_disk.key_epoch, old.key_epoch);
+
+    // Human form, and the manual command ignores `token_renew_days = 0`.
+    write_config(&fleet.root, "[mesh.gateway]\ntoken_renew_days = 0\n");
+    let output = cli(&fleet.root)
+        .args(["mesh", "gateway", "renew"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let line = String::from_utf8(output).unwrap();
+    assert!(
+        line.starts_with(&format!("renewed gateway token for {}; expires ", old.gateway_id))
+            || line.starts_with(&format!(
+                "gateway token for {} was minted this second and is already the newest; not renewed; expires ",
+                old.gateway_id
+            )),
+        "{line}"
+    );
+}
+
+#[test]
+fn gateway_renew_in_the_same_second_as_the_current_token_reports_not_renewed() {
+    let fleet = fleet();
+    let cfg = cfg_for(&fleet.root);
+    let at = TestClock::new(Utc::now() - Duration::hours(1));
+    let old = enroll_at(&fleet.root, &fleet.root, &at);
+    let before = token_bytes(&fleet.root);
+
+    let same = a2a::commands::mesh_cmd::renew_self_now(&fleet.root, &cfg, &at).unwrap();
+    assert!(!same.renewed, "a token minted this second cannot be strictly newer");
+    assert_eq!(same.claims.exp, old.exp);
+    assert_eq!(token_bytes(&fleet.root), before, "file untouched");
+
+    let later = TestClock::new(at.now() + Duration::seconds(1));
+    let next = a2a::commands::mesh_cmd::renew_self_now(&fleet.root, &cfg, &later).unwrap();
+    assert!(next.renewed);
+    assert_eq!(next.claims.exp, old.exp + 1);
+}
+
+#[test]
+fn gateway_renew_on_a_member_is_refused_with_the_root_side_command() {
+    let fleet = fleet();
+    let before = token_bytes(&fleet.a);
+    cli(&fleet.a)
+        .args(["mesh", "gateway", "renew"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("GATEWAY_NOT_ROOT"))
+        .stderr(predicates::str::contains(format!(
+            "a2a mesh fleet renew {}",
+            fleet.gw_a
+        )));
+    let (code, out, _) = cli_json(&fleet.a, &["mesh", "gateway", "renew"]);
+    assert_eq!(code, 2);
+    assert_eq!(out["error"]["code"], "GATEWAY_NOT_ROOT");
+    assert_eq!(token_bytes(&fleet.a), before, "member token untouched");
+}
+
+/// `ingress_fleet` plus a `file:` registry shared by the root and B, holding
+/// B's ValidSigned row (published by B's own `mesh gateway resign`).
+fn registry_fleet() -> (Fleet, String, FileRegistry) {
+    let (fleet, root_gw) = ingress_fleet();
+    let registry_dir = fleet._tmp.path().join("registry");
+    let registry = FileRegistry::new(&registry_dir);
+    registry.init_schema().unwrap();
+    let url = format!("file:{}", registry_dir.display());
+    for home in [&fleet.root, &fleet.a, &fleet.b] {
+        write_registry_env(home, &url).unwrap();
+    }
+    cli(&fleet.b).args(["mesh", "gateway", "resign"]).assert().success();
+    (fleet, root_gw, registry)
+}
+
+fn fleet_ls_row(root: &A2aHome, gateway_id: &str) -> serde_json::Value {
+    let (code, out, stderr) = cli_json(root, &["mesh", "fleet", "ls"]);
+    assert_eq!(code, 0, "{out}\n{stderr}");
+    out["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["gateway_id"] == gateway_id)
+        .cloned()
+        .unwrap_or_else(|| panic!("no row for {gateway_id}: {out}"))
+}
+
+#[test]
+fn fleet_renew_spools_a_note_writes_the_ledger_and_the_out_file() {
+    let (fleet, _root_gw, _registry) = registry_fleet();
+    let old = current_claims(&fleet, &fleet.b);
+    let out_file = fleet._tmp.path().join("b-renewal.token");
+    let (code, out, stderr) = cli_json(
+        &fleet.root,
+        &["mesh", "fleet", "renew", &fleet.gw_b, "--out", out_file.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{out}\n{stderr}");
+    assert_eq!(out["command"], "mesh fleet renew");
+    let data = &out["data"];
+    assert_eq!(data["sent"], true);
+    assert_eq!(data["gateway_id"], fleet.gw_b.as_str());
+    assert_eq!(data["token_path"], out_file.to_str().unwrap());
+    let exp = data["exp"].as_i64().unwrap();
+    assert!(exp > old.exp);
+    assert!(data["expires_at"].is_string());
+
+    let entry = renewal::ledger_load(&fleet.root, &fleet.gw_b).expect("ledger written");
+    assert_eq!(entry.exp, exp);
+    let spooled = spooled_renewals(&fleet.root, &fleet.gw_b);
+    assert_eq!(spooled.len(), 1);
+    assert_eq!(spooled_exp(&spooled[0]), exp);
+    let mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // The manual path: B installs the file with no guard bypassed.
+    cli(&fleet.b)
+        .args(["mesh", "gateway", "install-token", "--file", out_file.to_str().unwrap()])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("bypassed guard").not());
+    assert_eq!(current_claims(&fleet, &fleet.b).exp, exp);
+
+    // Without --out: token_path is null.
+    let (code, out, _) = cli_json(&fleet.root, &["mesh", "fleet", "renew", &fleet.gw_b]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out["data"]["token_path"].is_null());
+    assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1, "previous note withdrawn");
+}
+
+#[test]
+fn fleet_renew_refuses_an_unknown_gateway_and_an_unsigned_row() {
+    let (fleet, _root_gw, registry) = registry_fleet();
+    let (code, out, _) = cli_json(&fleet.root, &["mesh", "fleet", "renew", "gw-nobody"]);
+    assert_eq!(code, 9, "{out}");
+    assert_eq!(out["error"]["code"], "RENEWAL_NOT_ELIGIBLE");
+    assert!(out["error"]["message"].as_str().unwrap().contains("gw-nobody"));
+
+    // A legacy unsigned row for A: the manual enroll path is the remedy.
+    let row = live_row(&fleet, &fleet.a, &fleet.gw_a);
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(registry.upsert_self(row))
+        .unwrap();
+    let (code, out, _) = cli_json(&fleet.root, &["mesh", "fleet", "renew", &fleet.gw_a]);
+    assert_eq!(code, 9, "{out}");
+    assert_eq!(out["error"]["code"], "RENEWAL_NOT_ELIGIBLE");
+    assert!(out["error"]["message"].as_str().unwrap().contains("not_valid_signed"), "{out}");
+    let remedy = out["error"]["remedy"].as_str().unwrap();
+    assert!(
+        remedy.contains(&format!("a2a mesh fleet enroll --gateway-id {} --pubkey", fleet.gw_a)),
+        "{remedy}"
+    );
+    // The pubkey comes from the member itself, never from an unverified row.
+    assert!(remedy.contains("--pubkey <b64> --out <file>"), "{remedy}");
+    assert!(spooled_renewals(&fleet.root, &fleet.gw_a).is_empty());
+    assert!(renewal::ledger_load(&fleet.root, &fleet.gw_a).is_none());
+
+    // A member home cannot run it at all.
+    let (code, out, _) = cli_json(&fleet.b, &["mesh", "fleet", "renew", &fleet.gw_a]);
+    assert_ne!(code, 0, "{out}");
+}
+
+#[test]
+fn fleet_renew_with_zero_window_still_works() {
+    let (fleet, _root_gw, _registry) = registry_fleet();
+    write_config(&fleet.root, "[mesh.gateway]\ntoken_renew_days = 0\n");
+    assert_eq!(cfg_for(&fleet.root).mesh.gateway.token_renew_days, 0);
+    let (code, out, stderr) = cli_json(&fleet.root, &["mesh", "fleet", "renew", &fleet.gw_b]);
+    assert_eq!(code, 0, "{out}\n{stderr}");
+    assert_eq!(out["data"]["sent"], true);
+    assert_eq!(spooled_renewals(&fleet.root, &fleet.gw_b).len(), 1);
+}
+
+#[test]
+fn fleet_ls_shows_sent_then_installed() {
+    let (fleet, _root_gw, _registry) = registry_fleet();
+    // Before any renewal: JSON null, human dash.
+    assert!(fleet_ls_row(&fleet.root, &fleet.gw_b)["renewal"].is_null());
+    let human = cli(&fleet.root)
+        .args(["mesh", "fleet", "ls"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let human = String::from_utf8(human).unwrap();
+    assert!(human.lines().next().unwrap().ends_with(" renewal=—"), "{human}");
+
+    let out_file = fleet._tmp.path().join("b.token");
+    let (code, out, _) = cli_json(
+        &fleet.root,
+        &["mesh", "fleet", "renew", &fleet.gw_b, "--out", out_file.to_str().unwrap()],
+    );
+    assert_eq!(code, 0, "{out}");
+    let exp = out["data"]["exp"].as_i64().unwrap();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let row = fleet_ls_row(&fleet.root, &fleet.gw_b);
+    assert_eq!(row["renewal"]["state"], "sent", "{row}");
+    assert_eq!(row["renewal"]["exp"], exp);
+    assert!(row["renewal"]["sent_at"].is_string());
+    assert!(row["renewal"]["delivered_at"].is_null());
+    let human = cli(&fleet.root)
+        .args(["mesh", "fleet", "ls"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let human = String::from_utf8(human).unwrap();
+    assert!(human.contains(&format!(" renewal=sent {today}")), "{human}");
+
+    // B installs the token; install-token re-signs B's row with it.
+    cli(&fleet.b)
+        .args(["mesh", "gateway", "install-token", "--file", out_file.to_str().unwrap()])
+        .assert()
+        .success();
+    let row = fleet_ls_row(&fleet.root, &fleet.gw_b);
+    assert_eq!(row["renewal"]["state"], "installed", "{row}");
+    assert_eq!(row["renewal"]["exp"], exp);
+    let human = cli(&fleet.root)
+        .args(["mesh", "fleet", "ls"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let human = String::from_utf8(human).unwrap();
+    assert!(human.contains(&format!(" renewal=installed {today}")), "{human}");
+}

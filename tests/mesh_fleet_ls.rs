@@ -293,6 +293,34 @@ fn forget_signed_command_logs_the_deliberate_reset_and_keeps_the_signature_bit()
     assert!(mark.first_signature);
 }
 
+#[test]
+fn fleet_ls_renewal_is_null_and_a_dash_without_a_ledger_entry() {
+    let fixture = FleetFixture::new();
+    let output = fixture
+        .command()
+        .args(["--json", "mesh", "fleet", "ls"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let row = &output["data"]["rows"][0];
+    assert_eq!(row["gateway_id"], fixture.msg.gateway_id.as_str());
+    assert!(row.get("renewal").is_some_and(serde_json::Value::is_null), "{row}");
+
+    let human = fixture
+        .command()
+        .args(["mesh", "fleet", "ls"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let human = String::from_utf8(human).unwrap();
+    assert!(human.lines().next().unwrap().ends_with(" renewal=\u{2014}"), "{human}");
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()

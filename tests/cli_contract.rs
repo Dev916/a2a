@@ -66,3 +66,23 @@ fn toolchain_is_pinned() {
     assert!(manifest.contains("rand = \"0.8") || manifest.contains("rand = { version = \"0.8"));
     assert!(manifest.contains("nix = \"0.29") || manifest.contains("nix = { version = \"0.29"));
 }
+
+#[test]
+fn mesh_renew_subcommands_are_on_the_surface() {
+    for args in [
+        ["mesh", "gateway", "renew", "--help"].as_slice(),
+        ["mesh", "fleet", "renew", "--help"].as_slice(),
+    ] {
+        let out = Command::cargo_bin("a2a").unwrap().args(args).assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(stdout.contains("--json"), "{args:?}: {stdout}");
+    }
+    let out = Command::cargo_bin("a2a")
+        .unwrap()
+        .args(["mesh", "fleet", "renew", "--help"])
+        .assert()
+        .success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("--out <FILE>"), "{stdout}");
+    assert!(stdout.contains("<GATEWAY_ID>"), "{stdout}");
+}

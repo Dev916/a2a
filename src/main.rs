@@ -103,6 +103,7 @@ fn command_name(cmd: &Cmd) -> &'static str {
                 MeshFleetCmd::RotationStatus { .. } => "mesh fleet rotation-status",
                 MeshFleetCmd::SetRegistry { .. } => "mesh fleet set-registry",
                 MeshFleetCmd::HardeningStatus { .. } => "mesh fleet hardening-status",
+                MeshFleetCmd::Renew { .. } => "mesh fleet renew",
             },
             MeshCmd::Gateway { cmd } => match cmd {
                 MeshGatewayCmd::Run { .. } => "mesh gateway run",
@@ -114,6 +115,7 @@ fn command_name(cmd: &Cmd) -> &'static str {
                 MeshGatewayCmd::InstallToken { .. } => "mesh gateway install-token",
                 MeshGatewayCmd::InstallRootNext { .. } => "mesh gateway install-root-next",
                 MeshGatewayCmd::Resign => "mesh gateway resign",
+                MeshGatewayCmd::Renew { .. } => "mesh gateway renew",
             },
             MeshCmd::Work { cmd } => match cmd {
                 MeshWorkCmd::Send(_) => "mesh work send",

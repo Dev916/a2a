@@ -71,7 +71,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 - Error codes (both `ExitCode::Precondition`): `TOKEN_ISSUER_RETIRED` (issuer role is `Prev`), `TOKEN_NOT_NEWER` (`claims.exp <= current exp`).
 - `bypassed` values: `"issuer_retired"`, `"not_newer"` (Manual only; always empty for Auto).
 
-- [ ] **Step 1: Write the failing tests** in `tests/mesh_keys.rs` (reuse that file's existing root/joiner fixture helpers):
+- [x] **Step 1: Write the failing tests** in `tests/mesh_keys.rs` (reuse that file's existing root/joiner fixture helpers):
 
   - `auto_guard_installs_a_newer_token_from_the_current_root` — joiner holds a token minted 61 days ago; mint a fresh one now; `Auto` returns `Ok`, `issuer_role == RootRole::Current`, `bypassed.is_empty()`, file now holds the new token.
   - `auto_guard_refuses_a_token_that_is_not_newer_and_leaves_the_file_untouched` — joiner holds a fresh token; offer the 61-day-old one; `err.code == "TOKEN_NOT_NEWER"`; file bytes unchanged. Also offer the SAME token again → `TOKEN_NOT_NEWER`.
@@ -80,15 +80,15 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - `manual_guard_installs_an_older_token_and_names_the_bypassed_guard` — `Manual` with the older token → `Ok`, `bypassed == vec!["not_newer"]`.
   - `guarded_install_keeps_todays_identity_checks` — token for another gateway id → `TOKEN_MISMATCH`-family code exactly as `install_gateway_token` returns today, under both guards.
 
-- [ ] **Step 2: Run** `cargo test --test mesh_keys guard` → FAIL (unresolved `InstallGuard`).
+- [x] **Step 2: Run** `cargo test --test mesh_keys guard` → FAIL (unresolved `InstallGuard`).
 
-- [ ] **Step 3: Implement.** In `install_gateway_token_guarded`: keep today's checks in today's order, but use `verify_token_with_issuer` (returns `(claims, issuer_fpr)`) and `RootSet::role_of(&issuer_fpr)` for the role. Read the current `exp` with `gateway_token(home)` + `verify_token_no_clock`; any failure to read or verify the current token means "no current exp". Evaluate both guards BEFORE `write_string_0600`; under `Auto` return the error, under `Manual` push to `bypassed`.
+- [x] **Step 3: Implement.** In `install_gateway_token_guarded`: keep today's checks in today's order, but use `verify_token_with_issuer` (returns `(claims, issuer_fpr)`) and `RootSet::role_of(&issuer_fpr)` for the role. Read the current `exp` with `gateway_token(home)` + `verify_token_no_clock`; any failure to read or verify the current token means "no current exp". Evaluate both guards BEFORE `write_string_0600`; under `Auto` return the error, under `Manual` push to `bypassed`.
 
-- [ ] **Step 4: CLI warning.** `InstallToken` calls the guarded form with `InstallGuard::Manual`; for each entry in `bypassed` print `a2a: warning: bypassed guard: <name> (manual install)` to stderr (also in `--json` mode; add `"bypassed": [...]` to the JSON data).
+- [x] **Step 4: CLI warning.** `InstallToken` calls the guarded form with `InstallGuard::Manual`; for each entry in `bypassed` print `a2a: warning: bypassed guard: <name> (manual install)` to stderr (also in `--json` mode; add `"bypassed": [...]` to the JSON data).
 
-- [ ] **Step 5: Run** `cargo test --test mesh_keys && cargo test --test mesh_enroll && cargo test --lib mesh::keys` → PASS; clippy count 8.
+- [x] **Step 5: Run** `cargo test --test mesh_keys && cargo test --test mesh_enroll && cargo test --lib mesh::keys` → PASS; clippy count 8.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
   ```bash
   git add src/mesh/keys.rs src/commands/mesh_cmd.rs tests/mesh_keys.rs
   git commit --no-verify -m "keys: guarded token install — issuer role + strictly-newer checked before the write (a2a-edo)"
@@ -112,11 +112,11 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 **Interfaces:**
 - Produces: `cfg.mesh.gateway.token_renew_days: u64` (default 30; 0 = automatic renewal off).
 
-- [ ] **Step 1: Failing test** in `tests/config_layering.rs`: `token_renew_days_defaults_to_30_and_layers_from_toml_and_env` — default 30; `[mesh.gateway] token_renew_days = 45` in config.toml → 45; env `A2A_MESH_GATEWAY_TOKEN_RENEW_DAYS=0` → 0.
-- [ ] **Step 2: Run** `cargo test --test config_layering token_renew` → FAIL.
-- [ ] **Step 3: Implement** following the `rotation_soak_secs` field exactly (every place it appears).
-- [ ] **Step 4: Run** `cargo test --test config_layering && cargo test --test mesh_gateway_lifecycle mesh_gateway_config_surface && cargo test --lib config:: && cargo test --test cli_contract` → PASS; clippy 8.
-- [ ] **Step 5: Commit** `git add src/config.rs src/mesh/gateway/mod.rs tests/config_layering.rs tests/mesh_gateway_lifecycle.rs && git commit --no-verify -m "config: mesh.gateway.token_renew_days (default 30, 0 disables) (a2a-edo)"`
+- [x] **Step 1: Failing test** in `tests/config_layering.rs`: `token_renew_days_defaults_to_30_and_layers_from_toml_and_env` — default 30; `[mesh.gateway] token_renew_days = 45` in config.toml → 45; env `A2A_MESH_GATEWAY_TOKEN_RENEW_DAYS=0` → 0.
+- [x] **Step 2: Run** `cargo test --test config_layering token_renew` → FAIL.
+- [x] **Step 3: Implement** following the `rotation_soak_secs` field exactly (every place it appears).
+- [x] **Step 4: Run** `cargo test --test config_layering && cargo test --test mesh_gateway_lifecycle mesh_gateway_config_surface && cargo test --lib config:: && cargo test --test cli_contract` → PASS; clippy 8.
+- [x] **Step 5: Commit** `git add src/config.rs src/mesh/gateway/mod.rs tests/config_layering.rs tests/mesh_gateway_lifecycle.rs && git commit --no-verify -m "config: mesh.gateway.token_renew_days (default 30, 0 disables) (a2a-edo)"`
 
 ---
 
@@ -162,7 +162,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 - `renewal_note` shape (spec "Vocabulary"): `note_id = Some(renewal_note_id(..))`, `from = to = TOKEN_RENEWAL_PEER`, `kind = TOKEN_RENEWAL_KIND`, `text = ""`, `refs = {"token_renewal": {"token": <envelope>, "exp": <i64>, "key_epoch": <u64>}}`, `extra` empty. The gateway ids travel on the `SpooledNote` envelope (`from_gateway`, `to_gateway`), as for directive outcomes.
 - `self_renew` is due when: the local token is missing, unreadable, unverifiable (`verify_token_no_clock` fails) or `days_remaining(exp, now) <= token_renew_days`. It mints with `enroll_gateway_token_at_epoch(home, self_id, self_pubkey, current_epoch_or_0, clock)` and installs through `InstallGuard::Auto`. It does NOT re-sign the registry row (callers do). `token_renew_days == 0 && !force` → `Ok(None)`.
 
-- [ ] **Step 1: Failing tests.**
+- [x] **Step 1: Failing tests.**
   Unit (`src/mesh/renewal.rs` `#[cfg(test)]`):
   - `days_remaining_rounds_like_the_gateway_health_block` — exp = now+1s → 1; now+86_400 → 1; now+86_401 → 2; now−1 → −1.
   - `ledger_round_trips_and_a_corrupt_ledger_file_reads_as_absent` — save/load equal; write `{not json` to the path → `ledger_load` is `None`.
@@ -177,10 +177,10 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - `self_renew_succeeds_on_a_home_with_no_registry_env` (Review Focus 2).
   - `withdraw_spooled_removes_only_notes_of_that_kind` — spool one `token_renewal` and one plain note to the same gateway; withdraw returns 1; the plain note is still deliverable.
 
-- [ ] **Step 2: Run** `cargo test --lib mesh::renewal; cargo test --test mesh_token_renewal` → FAIL (module missing).
-- [ ] **Step 3: Implement** the interfaces above. `withdraw_spooled` iterates `note_paths(&outbound_dir(home, to_gateway))`, `read_spooled`, removes matches, and logs one `log_note_action(.., "withdrawn")` per removal.
-- [ ] **Step 4: Run** the two commands again → PASS; clippy 8.
-- [ ] **Step 5: Commit** `git add src/mesh/renewal.rs src/mesh/mod.rs src/mesh/gateway/notes_wire.rs tests/mesh_token_renewal.rs && git commit --no-verify -m "mesh: renewal module — ledger, renewal note, root self-renew (a2a-edo)"`
+- [x] **Step 2: Run** `cargo test --lib mesh::renewal; cargo test --test mesh_token_renewal` → FAIL (module missing).
+- [x] **Step 3: Implement** the interfaces above. `withdraw_spooled` iterates `note_paths(&outbound_dir(home, to_gateway))`, `read_spooled`, removes matches, and logs one `log_note_action(.., "withdrawn")` per removal.
+- [x] **Step 4: Run** the two commands again → PASS; clippy 8.
+- [x] **Step 5: Commit** `git add src/mesh/renewal.rs src/mesh/mod.rs src/mesh/gateway/notes_wire.rs tests/mesh_token_renewal.rs && git commit --no-verify -m "mesh: renewal module — ledger, renewal note, root self-renew (a2a-edo)"`
 
 ---
 
@@ -205,7 +205,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   member on refusal: the existing note row shape with `"action":"ingress_refused"` plus `"reason":<error code or "malformed">`;
   root on delivered ack: ledger `delivered_at` set.
 
-- [ ] **Step 1: Failing tests** (`tests/mesh_token_renewal.rs`, file-layer transport via `deliver()`):
+- [x] **Step 1: Failing tests** (`tests/mesh_token_renewal.rs`, file-layer transport via `deliver()`):
   - `ingress_installs_a_root_minted_renewal_and_acks_delivered` — B holds a 29-day token. Root home (also a gateway: give the `root` home an identity + its own token) mints for B with `enroll_gateway_token_at_epoch`, spools `renewal_note` to B, `deliver(root → B).delivered == 1`. Assert: B's `gw.token` is the new token; B's gateway.jsonl has one `token_renewed` row with `self == false` and the new `exp`; no `*.note.json` anywhere under B's `mesh/peers`; a second `deliver` of a re-spooled copy reports `duplicates == 1`.
   - `ingress_refuses_a_renewal_minted_for_another_gateway` — token minted for A delivered to B → `rejected == 1`, B's token unchanged, B's gateway.jsonl has `action == "ingress_refused"` with a `reason`, and the root's spool file is archived under `rejected` (not left to retry).
   - `a_replayed_older_renewal_is_refused_and_the_newer_token_stays` (Review Focus 1) — install renewal #2 first, then deliver renewal #1 (lower `exp`, different note id) → rejected, reason `TOKEN_NOT_NEWER`, file still #2.
@@ -214,12 +214,12 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 
   `tests/mesh_gateway_expose.rs`: `a_token_change_on_disk_is_re_signed_on_the_next_tick` — drive `ExposurePublisher::tick` once (resigned), replace `gw.token` with a newer token for the same identity, tick again inside `row_resign_secs` → `tick.resigned == true` and the stored row's `row_token` equals the new token.
 
-- [ ] **Step 2: Run** → FAIL.
-- [ ] **Step 3: Implement the `receive_note` branch** immediately after the `validate_note_ingress` block and before the `directive::DIRECTIVE_KIND` branch, exactly as the spec's "Member side (ingress)" pseudocode: on `Ok` → `remember_delivered`, append the `token_renewed` row, `log_note_action(.., "delivered")`, return `NoteAck::Delivered`; on any error or a missing token → log the refusal row with its reason and return `NoteAck::Rejected { code: "ingress_refused" }`. The note is never written to an inbox. Do not call any async/registry code here (this runs inside the link session); the row re-sign is the publisher's job (Step 5).
-- [ ] **Step 4: `handle_ack`** — in the `"delivered"` arm, when `envelope.note.kind == TOKEN_RENEWAL_KIND`, call `renewal::ledger_mark_delivered(sender, &envelope.to_gateway, <refs.token_renewal.exp>, Utc::now())`.
-- [ ] **Step 5: Publisher.** If `a_token_change_on_disk_is_re_signed_on_the_next_tick` already passes (the candidate `RowMsg.row_token_sha256` differs from `last_signed_msg`), change nothing. Otherwise make `tick` treat a `row_token_sha256` different from `last_signed_msg`'s as a forced re-sign.
-- [ ] **Step 6: Run** `cargo test --test mesh_token_renewal && cargo test --test mesh_gateway_expose && cargo test --test mesh_gateway_notes && cargo test --test mesh_command_acceptance && cargo test --lib mesh::` → PASS; clippy 8.
-- [ ] **Step 7: Commit** `git add src/mesh/gateway/notes_wire.rs src/mesh/gateway/expose.rs tests/mesh_token_renewal.rs tests/mesh_gateway_expose.rs && git commit --no-verify -m "gateway: install a root-pushed token renewal at ingress; ledger learns delivery (a2a-edo)"`
+- [x] **Step 2: Run** → FAIL.
+- [x] **Step 3: Implement the `receive_note` branch** immediately after the `validate_note_ingress` block and before the `directive::DIRECTIVE_KIND` branch, exactly as the spec's "Member side (ingress)" pseudocode: on `Ok` → `remember_delivered`, append the `token_renewed` row, `log_note_action(.., "delivered")`, return `NoteAck::Delivered`; on any error or a missing token → log the refusal row with its reason and return `NoteAck::Rejected { code: "ingress_refused" }`. The note is never written to an inbox. Do not call any async/registry code here (this runs inside the link session); the row re-sign is the publisher's job (Step 5).
+- [x] **Step 4: `handle_ack`** — in the `"delivered"` arm, when `envelope.note.kind == TOKEN_RENEWAL_KIND`, call `renewal::ledger_mark_delivered(sender, &envelope.to_gateway, <refs.token_renewal.exp>, Utc::now())`.
+- [x] **Step 5: Publisher.** If `a_token_change_on_disk_is_re_signed_on_the_next_tick` already passes (the candidate `RowMsg.row_token_sha256` differs from `last_signed_msg`), change nothing. Otherwise make `tick` treat a `row_token_sha256` different from `last_signed_msg`'s as a forced re-sign.
+- [x] **Step 6: Run** `cargo test --test mesh_token_renewal && cargo test --test mesh_gateway_expose && cargo test --test mesh_gateway_notes && cargo test --test mesh_command_acceptance && cargo test --lib mesh::` → PASS; clippy 8.
+- [x] **Step 7: Commit** `git add src/mesh/gateway/notes_wire.rs src/mesh/gateway/expose.rs tests/mesh_token_renewal.rs tests/mesh_gateway_expose.rs && git commit --no-verify -m "gateway: install a root-pushed token renewal at ingress; ledger learns delivery (a2a-edo)"`
 
 ---
 
@@ -254,7 +254,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 - `renew_members_pass` return value (the health `renewal` block): on a member home `{"role":"member"}`; on a root `{"role":"root","checked":N,"due":[ids],"sent":[ids],"skipped":{reason:count}}`. When `token_renew_days == 0` on a root: `{"role":"root","disabled":true}` and nothing is minted.
 - `GatewayHealth` gains `#[serde(default)] pub renewal: Option<Value>`; `LoopEvent::Renewal(Value)` sets it (merging, so a `self_renewed_at` key written by Task 6 survives a later pass).
 
-- [ ] **Step 1: Failing tests** (`tests/mesh_token_renewal.rs`; build `(GatewayRow, RowVerdict)` inputs by hand — copy the `mesh_gateway_row` shape from `tests/common/mod.rs:345`, with `row_token = Some(<member's current token>)` and `last_heartbeat = now`):
+- [x] **Step 1: Failing tests** (`tests/mesh_token_renewal.rs`; build `(GatewayRow, RowVerdict)` inputs by hand — copy the `mesh_gateway_row` shape from `tests/common/mod.rs:345`, with `row_token = Some(<member's current token>)` and `last_heartbeat = now`):
   - `members_pass_renews_a_due_valid_signed_active_row` — B has 29 days; pass returns `sent == [gw_b]`, `due == [gw_b]`; ledger written with `exp` 90 days out and the row's `key_epoch`; exactly one spooled `token_renewal` note; delivering it to B installs it (end to end with Task 4).
   - `members_pass_skips_by_reason` — one row each: self (`"self"`), `RowVerdict::Unsigned{stripped:false}` (`"not_valid_signed"`), `last_heartbeat` 3×heartbeat+1 s ago (`"stale"`), `RowVerdict::Revoked` (`"revoked"`), `row_token = Some("garbage")` (`"token_unverifiable"`), fresh 90-day token (`"not_due"`). Assert `skipped` counts each reason once and nothing is spooled.
   - `a_second_pass_inside_the_cooldown_mints_nothing` (Review Focus 3) — run the pass twice; second pass: `skipped["cooldown"] == 1`, still one spooled note, ledger unchanged.
@@ -265,12 +265,12 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 
   Unit test in `src/observe/normalize/health.rs`: a health JSON with `"renewal":{"role":"root","checked":2}` yields a block named `"renewal"` carrying that object.
 
-- [ ] **Step 2: Run** → FAIL.
-- [ ] **Step 3: Implement `renew_member`** in the spec's order (root side steps 1–5): qualify → verify `row_token` with `verify_token_no_clock` against `RootSet::load(home)` → window → ledger cooldown (`ledger.exp > claims.exp && now - sent_at < MINT_COOLDOWN_SECS`) → mint `enroll_gateway_token_at_epoch(home, &claims.gateway_id, &claims.pubkey_b64, claims.key_epoch, clock)` → `withdraw_spooled(home, gateway_id, TOKEN_RENEWAL_KIND)` → `spool_note(home, cfg, self_gateway, gateway_id, renewal_note(..))` → `append_gateway_row({"ts","kind":"token_renewal_sent","gateway_id","exp"})` → `ledger_save`. Staleness uses `registry::staleness(row.last_heartbeat, now, cfg.mesh.gateway.registry_heartbeat_secs)`.
-- [ ] **Step 4: Wire it.** In `anti_entropy_loop`, inside the `Ok(rows)` arm after `refresh_registry_cache`, run `renew_members_pass` on `tokio::task::spawn_blocking` (clone home/config/rows) and send `LoopEvent::Renewal(block)`. A join error is logged and ignored; it must never return `Err` from the loop.
-- [ ] **Step 5: Plane.** Add a `renewal` block to `src/observe/normalize/health.rs` next to `"rotation"` using the same helper (the health object carries `renewal` directly).
-- [ ] **Step 6: Run** `cargo test --test mesh_token_renewal && cargo test --lib observe:: && cargo test --test cmd_observe && cargo test --test observe_readonly && cargo test --test mesh_gateway_lifecycle` → PASS; clippy 8.
-- [ ] **Step 7: Commit** `git add src/mesh/renewal.rs src/mesh/gateway/mod.rs src/observe/normalize/health.rs tests/mesh_token_renewal.rs && git commit --no-verify -m "gateway: root renews due members on the anti-entropy tick; renewal health block (a2a-edo)"`
+- [x] **Step 2: Run** → FAIL.
+- [x] **Step 3: Implement `renew_member`** in the spec's order (root side steps 1–5): qualify → verify `row_token` with `verify_token_no_clock` against `RootSet::load(home)` → window → ledger cooldown (`ledger.exp > claims.exp && now - sent_at < MINT_COOLDOWN_SECS`) → mint `enroll_gateway_token_at_epoch(home, &claims.gateway_id, &claims.pubkey_b64, claims.key_epoch, clock)` → `withdraw_spooled(home, gateway_id, TOKEN_RENEWAL_KIND)` → `spool_note(home, cfg, self_gateway, gateway_id, renewal_note(..))` → `append_gateway_row({"ts","kind":"token_renewal_sent","gateway_id","exp"})` → `ledger_save`. Staleness uses `registry::staleness(row.last_heartbeat, now, cfg.mesh.gateway.registry_heartbeat_secs)`.
+- [x] **Step 4: Wire it.** In `anti_entropy_loop`, inside the `Ok(rows)` arm after `refresh_registry_cache`, run `renew_members_pass` on `tokio::task::spawn_blocking` (clone home/config/rows) and send `LoopEvent::Renewal(block)`. A join error is logged and ignored; it must never return `Err` from the loop.
+- [x] **Step 5: Plane.** Add a `renewal` block to `src/observe/normalize/health.rs` next to `"rotation"` using the same helper (the health object carries `renewal` directly).
+- [x] **Step 6: Run** `cargo test --test mesh_token_renewal && cargo test --lib observe:: && cargo test --test cmd_observe && cargo test --test observe_readonly && cargo test --test mesh_gateway_lifecycle` → PASS; clippy 8.
+- [x] **Step 7: Commit** `git add src/mesh/renewal.rs src/mesh/gateway/mod.rs src/observe/normalize/health.rs tests/mesh_token_renewal.rs && git commit --no-verify -m "gateway: root renews due members on the anti-entropy tick; renewal health block (a2a-edo)"`
 
 ---
 
@@ -296,7 +296,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - `health.renewal.self_renewed_at` (RFC 3339) merged into the `renewal` block after a self-renewal.
   - Test knobs (env, milliseconds): `A2A_TEST_MESH_GATEWAY_TOKEN_RECHECK_MS` (default 60 000: degraded retry AND running-state lifecycle re-read), `A2A_TEST_MESH_GATEWAY_SELF_RENEW_MS` (default 21 600 000 = 6 h).
 
-- [ ] **Step 1: Failing tests** in `tests/mesh_gateway_lifecycle.rs` (use `spawn_gateway`, `prepare_gateway_home`, and a new `prepare_member_home(home, registry_dir, root_home)` that copies `root.pub` + writes `registry.env` and installs a token minted by the root home with a given clock). All set `A2A_TEST_MESH_GATEWAY_TOKEN_RECHECK_MS=200`:
+- [x] **Step 1: Failing tests** in `tests/mesh_gateway_lifecycle.rs` (use `spawn_gateway`, `prepare_gateway_home`, and a new `prepare_member_home(home, registry_dir, root_home)` that copies `root.pub` + writes `registry.env` and installs a token minted by the root home with a given clock). All set `A2A_TEST_MESH_GATEWAY_TOKEN_RECHECK_MS=200`:
   - Replace `gateway_startup_refuses_expired_token` with `a_member_with_an_expired_token_starts_degraded_and_recovers_when_a_token_lands` — spawn; within 5 s health file shows `state == "degraded"`, `escalation.kind == "token_expired"`, remedy contains `a2a mesh fleet renew`; `a2a mesh gateway status` exits 0; registry dir has NO row for this gateway (no loops ran); gateway.jsonl has exactly one `token_expired` row after 1 s (not one per retry). Then write a fresh root-minted token to `gw.token`; within 5 s `state == "running"`, `escalation` is null, a `token_recovered` row exists, and a registry row appears. SIGTERM → exits 0.
   - `a_root_with_an_expired_token_heals_itself_at_start` — root home, own token minted 91 days ago; spawn; within 5 s `state == "running"`, `token_renewed` row with `self == true`, `days_remaining == 90`.
   - `a_running_root_self_renews_inside_the_window` — token minted 61 days ago, `A2A_TEST_MESH_GATEWAY_SELF_RENEW_MS=300`; within 5 s `days_remaining == 90`, one `token_renewed` row (and not a second one over the next second), `health.renewal.self_renewed_at` set.
@@ -306,16 +306,16 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - Keep `GATEWAY_TOKEN_MISMATCH` / `GATEWAY_FLEET_MISMATCH` startup tests unchanged and passing (still exit non-zero).
   - Change the existing invalid-token startup test (~line 677) to expect degraded with `escalation.kind == "token_invalid"`.
 
-- [ ] **Step 2: Run** `cargo test --test mesh_gateway_lifecycle` → the new tests FAIL.
+- [x] **Step 2: Run** `cargo test --test mesh_gateway_lifecycle` → the new tests FAIL.
 
-- [ ] **Step 3: Implement.**
+- [x] **Step 3: Implement.**
   - `run()`: call `ensure_and_verify_gateway_enrollment`; on `Err` with code `GATEWAY_TOKEN_EXPIRED` or `GATEWAY_TOKEN_INVALID` carry the error into `supervise` as `degraded: Option<AppError>`; every other error returns as today. Lock + pidfile are taken in both cases.
   - `supervise()`: before `bootstrap_registry_runtime` (which re-verifies enrollment and would fail), run a degraded pre-phase when `degraded.is_some()`: write health (`state = "degraded"`, escalation), log `token_expired` once, then loop — attempt `renewal::self_renew(home, &cfg, &SystemClock, false)` on `spawn_blocking` when `is_root_home` (log `token_renewed self:true` on `Some`), re-run `verify_gateway_token`; on success log `token_recovered`, clear escalation and fall through to the normal start path (one start path, no duplicated loop spawning); otherwise rewrite health every `HEALTH_FLUSH_INTERVAL` and wait the recheck interval, selecting on SIGTERM / ctrl-c (→ graceful `DaemonOutcome`). No link, listener or registry call happens in this phase.
   - Running state: two `tokio::time::interval`s in the supervise `select!` — recheck (`health.load_token_lifecycle(home, Utc::now())` then write health) and self-renew (first tick immediate; `spawn_blocking(self_renew)`; on `Some(claims)` log the row, reload lifecycle, set `renewal.self_renewed_at`). A self-renew error is logged as `{"kind":"token_renew_failed","detail"}` and never ends the daemon.
   - `run_daemon_parent`: accept `health.state == "running" || "degraded"`; add `"degraded": <bool>` to the returned JSON.
 
-- [ ] **Step 4: Run** `cargo test --test mesh_gateway_lifecycle && cargo test --test mesh_gateway_service && cargo test --test mesh_gateway_e2e && cargo test --test mesh_enroll && cargo test --lib mesh::gateway` → PASS (re-run a failure alone once before believing it); clippy 8.
-- [ ] **Step 5: Commit** `git add src/mesh/gateway/mod.rs tests/mesh_gateway_lifecycle.rs && git commit --no-verify -m "gateway: degraded start on an expired/invalid token, root self-renew timer, lifecycle re-read (a2a-edo)"`
+- [x] **Step 4: Run** `cargo test --test mesh_gateway_lifecycle && cargo test --test mesh_gateway_service && cargo test --test mesh_gateway_e2e && cargo test --test mesh_enroll && cargo test --lib mesh::gateway` → PASS (re-run a failure alone once before believing it); clippy 8.
+- [x] **Step 5: Commit** `git add src/mesh/gateway/mod.rs tests/mesh_gateway_lifecycle.rs && git commit --no-verify -m "gateway: degraded start on an expired/invalid token, root self-renew timer, lifecycle re-read (a2a-edo)"`
 
 ---
 
@@ -340,17 +340,17 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - `fleet renew`: `{"sent":true,"gateway_id","exp","expires_at","token_path":<path|null>}`; a skip is an error `RENEWAL_NOT_ELIGIBLE` (Precondition) whose message names the reason and, for `not_valid_signed`/`stale`/`token_unverifiable`, the remedy `a2a mesh fleet enroll --gateway-id <id> --pubkey <b64> --out <file>` (the manual path).
   - `fleet ls` row field `renewal`: `null`, or `{"state":"sent"|"installed","exp","sent_at","delivered_at"}`; `"installed"` when the row token's `exp == ledger.exp`. Human table: a trailing `renewal` cell — `sent 2026-12-01`, `installed 2026-12-01`, or `—`.
 
-- [ ] **Step 1: Failing tests.**
+- [x] **Step 1: Failing tests.**
   - `gateway_renew_on_a_root_mints_and_installs_now` (fresh 90-day token → still renews; new `exp` > old; no `registry.env` → `signed_at` null, exit 0).
   - `gateway_renew_on_a_member_is_refused_with_the_root_side_command` (exit code 2, stderr has `GATEWAY_NOT_ROOT` and `a2a mesh fleet renew <id>`).
   - `fleet_renew_spools_a_note_writes_the_ledger_and_the_out_file` — root home with a `file://` registry holding B's ValidSigned active row (publish it with `ExposurePublisher` as `tests/mesh_fleet_ls.rs` does); run the CLI; assert ledger, one spooled note, file mode 0600, and that `mesh gateway install-token --file` on B accepts the file with no `bypassed guard` warning.
   - `fleet_renew_refuses_an_unknown_gateway_and_an_unsigned_row` (`RENEWAL_NOT_ELIGIBLE`).
   - `fleet_renew_with_zero_window_still_works` (manual command ignores `token_renew_days = 0`).
   - `fleet_ls_shows_sent_then_installed` — after `fleet renew`: `sent`; after B installs and re-signs its row: `installed`; a gateway with no ledger: JSON `null`, human `—`.
-- [ ] **Step 2: Run** → FAIL.
-- [ ] **Step 3: Implement.** `gateway renew`: `!is_root_home` → `GATEWAY_NOT_ROOT`; else `self_renew(home, cfg, &SystemClock, true)`, then `resign_gateway_row` only when `mesh/fleet/registry.env` exists (a re-sign failure is a stderr warning, exit stays 0: the token is installed). `fleet renew`: `require_fleet_root_key`, `discover()`, find the row, `renew_member(.., force = true, token_out)`; `--out` writes with `write_file_0600`.
-- [ ] **Step 4: Run** `cargo test --test mesh_token_renewal && cargo test --test mesh_fleet_ls && cargo test --test cli_contract && cargo test --test mesh_enroll` → PASS; clippy 8.
-- [ ] **Step 5: Commit** `git add src/cli.rs src/main.rs src/commands/mesh_cmd.rs tests/mesh_token_renewal.rs tests/mesh_fleet_ls.rs tests/cli_contract.rs && git commit --no-verify -m "mesh cli: gateway renew, fleet renew [--out], fleet ls renewal column (a2a-edo)"`
+- [x] **Step 2: Run** → FAIL.
+- [x] **Step 3: Implement.** `gateway renew`: `!is_root_home` → `GATEWAY_NOT_ROOT`; else `self_renew(home, cfg, &SystemClock, true)`, then `resign_gateway_row` only when `mesh/fleet/registry.env` exists (a re-sign failure is a stderr warning, exit stays 0: the token is installed). `fleet renew`: `require_fleet_root_key`, `discover()`, find the row, `renew_member(.., force = true, token_out)`; `--out` writes with `write_file_0600`.
+- [x] **Step 4: Run** `cargo test --test mesh_token_renewal && cargo test --test mesh_fleet_ls && cargo test --test cli_contract && cargo test --test mesh_enroll` → PASS; clippy 8.
+- [x] **Step 5: Commit** `git add src/cli.rs src/main.rs src/commands/mesh_cmd.rs tests/mesh_token_renewal.rs tests/mesh_fleet_ls.rs tests/cli_contract.rs && git commit --no-verify -m "mesh cli: gateway renew, fleet renew [--out], fleet ls renewal column (a2a-edo)"`
 
 ---
 
@@ -372,7 +372,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 - Consumes: `cfg.mesh.gateway.token_renew_days`, `renewal::{days_remaining, is_root_home, ledger_load}`, `gateway::is_running`.
 - Produces: `gateway_enrollment` detail prefixes `token_expiring:` / `token_expired:`; check id `renewal_loop`.
 
-- [ ] **Step 1: Failing tests** (`tests/cmd_doctor.rs`):
+- [x] **Step 1: Failing tests** (`tests/cmd_doctor.rs`):
   - `gateway_enrollment_is_ok_outside_the_window` (fresh token → ok, as today).
   - `gateway_enrollment_warns_token_expiring_on_a_root_with_the_renew_command`.
   - `gateway_enrollment_warns_token_expiring_on_a_member_with_the_root_side_remedy` — remedy is exactly: ``the fleet root renews this automatically; if it has not landed in a day, ask the root to run `a2a mesh fleet renew <id>` ``.
@@ -380,10 +380,10 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   - `renewal_loop_is_ok_with_no_ledger_and_on_a_member` (detail `not a fleet root — skipped` on a member).
   - `renewal_loop_warns_when_a_renewal_sent_over_48h_ago_was_never_installed` — root home, `file://` registry with member row token `exp = E1`, ledger `{exp: E2 > E1, sent_at: now − 49 h}` → warn naming the gateway id, remedy `a2a mesh fleet renew <id> --out <file>`. Same ledger at 47 h → ok. Ledger `exp == row exp` → ok.
   - `renewal_loop_is_ok_when_the_registry_is_unreachable` (registry.env points at a missing dir → ok with detail `registry unreadable — skipped`; doctor never fails on this check).
-- [ ] **Step 2: Run** `cargo test --test cmd_doctor` → FAIL.
-- [ ] **Step 3: Implement.** Expired case: `verify_gateway_token` returns `GATEWAY_TOKEN_EXPIRED` → build the `token_expired` warn (read `exp` via `verify_token_no_clock`), appending ` — the gateway is running degraded` when `gateway::is_running(home)`. Other verify errors keep today's warn. `renewal_loop` opens the registry inside a runtime built FIRST (the a2a-qyi rule: never build the sqlx pool before the tokio runtime), `discover()`, and compares each `mesh/renewals/*.json` entry with the row token's unverified `exp`.
-- [ ] **Step 4: Run** `cargo test --test cmd_doctor && cargo test --test sync_e2e && cargo test --lib commands::doctor` → PASS; clippy 8.
-- [ ] **Step 5: Commit** `git add src/commands/doctor.rs tests/cmd_doctor.rs tests/sync_e2e.rs && git commit --no-verify -m "doctor: token_expiring/token_expired warnings with the exact renew command; renewal_loop check (a2a-edo)"`
+- [x] **Step 2: Run** `cargo test --test cmd_doctor` → FAIL.
+- [x] **Step 3: Implement.** Expired case: `verify_gateway_token` returns `GATEWAY_TOKEN_EXPIRED` → build the `token_expired` warn (read `exp` via `verify_token_no_clock`), appending ` — the gateway is running degraded` when `gateway::is_running(home)`. Other verify errors keep today's warn. `renewal_loop` opens the registry inside a runtime built FIRST (the a2a-qyi rule: never build the sqlx pool before the tokio runtime), `discover()`, and compares each `mesh/renewals/*.json` entry with the row token's unverified `exp`.
+- [x] **Step 4: Run** `cargo test --test cmd_doctor && cargo test --test sync_e2e && cargo test --lib commands::doctor` → PASS; clippy 8.
+- [x] **Step 5: Commit** `git add src/commands/doctor.rs tests/cmd_doctor.rs tests/sync_e2e.rs && git commit --no-verify -m "doctor: token_expiring/token_expired warnings with the exact renew command; renewal_loop check (a2a-edo)"`
 
 ---
 
@@ -405,7 +405,7 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
 **Interfaces:**
 - Produces: `PendingDirectives.outcomes: Vec<(String, DirectiveOutcome, bool)>` where the bool is `consume` — true for a `Refused` verdict of any reason except `Duplicate`. `post_directive_outcomes` calls `directive::post_outcome` and, only after it returns `Ok`, `directive::remove_pending` for entries with `consume == true`. Imperative and Duplicate handling are unchanged.
 
-- [ ] **Step 1: Extend the acceptance test** `an_ungranted_directive_renders_no_imperative_content_and_is_audited_refused`, appending after its existing assertions:
+- [x] **Step 1: Extend the acceptance test** `an_ungranted_directive_renders_no_imperative_content_and_is_audited_refused`, appending after its existing assertions:
   ```rust
   // a2a-dgz: the refusal is terminal.
   let pending = fleet.b.root().join("mesh/directives/pending");
@@ -424,11 +424,11 @@ Also pinned: `token_renew_days = 0` disables automatic renewal but not the manua
   assert_ne!(resent.directive_id, directive.directive_id);
   ```
   Add unit tests: `a_bad_signature_refusal_is_consumed_too`; `a_duplicate_verdict_does_not_remove_the_pending_file`; `the_pending_file_survives_when_the_outcome_cannot_be_spooled` (make the outbound spool dir unwritable or pass an outcome that `post_outcome` rejects → error returned, pending file still present, so the next pass re-evaluates).
-- [ ] **Step 2: Run** `cargo test --test mesh_command_acceptance an_ungranted` → FAIL at the pending-dir assertion.
-- [ ] **Step 3: Implement** per Interfaces.
-- [ ] **Step 4: Docs.** In `docs/mesh-command.md` "Consent and grants" add: "A directive refused for lack of a grant is dropped; after granting, ask the sender to send it again."
-- [ ] **Step 5: Run** `cargo test --test mesh_command_acceptance && cargo test --test mesh_command && cargo test --test mesh_inject && cargo test --lib mesh::directive && cargo test --lib mesh::notes` → PASS; clippy 8.
-- [ ] **Step 6: Commit** `git add src/mesh/directive.rs src/mesh/notes.rs docs/mesh-command.md tests/mesh_command_acceptance.rs && git commit --no-verify -m "directives: a refusal is terminal — pending file removed once its outcome is spooled (a2a-dgz)"`
+- [x] **Step 2: Run** `cargo test --test mesh_command_acceptance an_ungranted` → FAIL at the pending-dir assertion.
+- [x] **Step 3: Implement** per Interfaces.
+- [x] **Step 4: Docs.** In `docs/mesh-command.md` "Consent and grants" add: "A directive refused for lack of a grant is dropped; after granting, ask the sender to send it again."
+- [x] **Step 5: Run** `cargo test --test mesh_command_acceptance && cargo test --test mesh_command && cargo test --test mesh_inject && cargo test --lib mesh::directive && cargo test --lib mesh::notes` → PASS; clippy 8.
+- [x] **Step 6: Commit** `git add src/mesh/directive.rs src/mesh/notes.rs docs/mesh-command.md tests/mesh_command_acceptance.rs && git commit --no-verify -m "directives: a refusal is terminal — pending file removed once its outcome is spooled (a2a-dgz)"`
 
 ---
 

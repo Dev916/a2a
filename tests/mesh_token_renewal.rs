@@ -289,3 +289,273 @@ fn withdraw_spooled_removes_only_notes_of_that_kind() {
         "one withdrawn log line per removal"
     );
 }
+
+// ---- Member ingress (Task 4) ----------------------------------------------
+
+/// The root home gets a gateway identity (it is a gateway too) and B is put
+/// back on a 29-day token, so a renewal minted now is strictly newer.
+fn ingress_fleet() -> (Fleet, String) {
+    let fleet = fleet();
+    let root_gw = root_with_token(&fleet, 0).gateway_id;
+    let past = TestClock::new(Utc::now() - Duration::days(61));
+    enroll_at(&fleet.root, &fleet.b, &past);
+    (fleet, root_gw)
+}
+
+/// Mint a token for `member` on the root at `clock`, keeping epoch 0.
+fn mint_for(root: &A2aHome, member: &A2aHome, clock: &dyn Clock) -> (String, TokenClaims) {
+    let identity = keys::gateway_identity(member, false).unwrap();
+    let (token, claims, _issuer) = keys::enroll_gateway_token_at_epoch(
+        root,
+        &identity.gateway_id,
+        &keys::gateway_public_key_b64(member).unwrap(),
+        0,
+        clock,
+    )
+    .unwrap();
+    (token, claims)
+}
+
+fn spool_renewal(
+    root: &A2aHome,
+    root_gw: &str,
+    to_gateway: &str,
+    claims: &TokenClaims,
+    token: &str,
+) -> std::path::PathBuf {
+    let note = renewal::renewal_note(claims, token, Utc::now());
+    notes_wire::spool_note(root, &cfg_for(root), root_gw, to_gateway, note).unwrap()
+}
+
+fn gateway_rows(home: &A2aHome) -> Vec<serde_json::Value> {
+    fs::read_to_string(home.root().join("mesh/gateway/gateway.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn renewed_rows(home: &A2aHome) -> Vec<serde_json::Value> {
+    gateway_rows(home)
+        .into_iter()
+        .filter(|row| row["kind"] == "token_renewed")
+        .collect()
+}
+
+fn refused_rows(home: &A2aHome) -> Vec<serde_json::Value> {
+    gateway_rows(home)
+        .into_iter()
+        .filter(|row| row["kind"] == "note" && row["action"] == "ingress_refused")
+        .collect()
+}
+
+/// Every `*.note.json` under the member's `mesh/peers` (inboxes included).
+fn peer_note_files(home: &A2aHome) -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.to_string_lossy().ends_with(".note.json") {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&home.root().join("mesh/peers"), &mut out);
+    out
+}
+
+fn archived(home: &A2aHome, bucket: &str, gateway: &str) -> usize {
+    fs::read_dir(home.root().join("mesh/outbound").join(bucket).join(gateway))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn ingress_installs_a_root_minted_renewal_and_acks_delivered() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    let (token, claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims, &token);
+
+    let report = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 1);
+    assert_eq!(report.delivered, 1, "{report:?}");
+    assert_eq!(report.rejected, 0);
+    assert_eq!(
+        fs::read_to_string(fleet.b.root().join("mesh/gateway/gw.token"))
+            .unwrap()
+            .trim(),
+        token
+    );
+    let rows = renewed_rows(&fleet.b);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["self"], json!(false));
+    assert_eq!(rows[0]["exp"], json!(claims.exp));
+    assert_eq!(rows[0]["from_gateway"], json!(root_gw));
+    assert!(rows[0]["ts"].is_string());
+    assert!(
+        peer_note_files(&fleet.b).is_empty(),
+        "a renewal is never written to an inbox: {:?}",
+        peer_note_files(&fleet.b)
+    );
+
+    // A re-spooled copy of the same note is a duplicate, and installs nothing.
+    let before = token_bytes(&fleet.b);
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims, &token);
+    let again = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 2);
+    assert_eq!(again.duplicates, 1, "{again:?}");
+    assert_eq!(token_bytes(&fleet.b), before);
+    assert_eq!(renewed_rows(&fleet.b).len(), 1);
+}
+
+#[test]
+fn ingress_refuses_a_renewal_minted_for_another_gateway() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    let (token_for_a, claims_a) = mint_for(&fleet.root, &fleet.a, &SystemClock);
+    let before = token_bytes(&fleet.b);
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims_a, &token_for_a);
+
+    let report = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 3);
+    assert_eq!(report.rejected, 1, "{report:?}");
+    assert_eq!(report.delivered, 0);
+    assert_eq!(token_bytes(&fleet.b), before, "B's token is byte-identical");
+    assert!(renewed_rows(&fleet.b).is_empty());
+    let refused = refused_rows(&fleet.b);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    let reason = refused[0]["reason"].as_str().unwrap();
+    assert!(!reason.is_empty() && reason != "malformed", "reason = {reason}");
+    assert!(peer_note_files(&fleet.b).is_empty());
+    assert_eq!(archived(&fleet.root, "rejected", &fleet.gw_b), 1);
+    assert_eq!(
+        fs::read_dir(fleet.root.root().join("mesh/outbound").join(&fleet.gw_b))
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "nothing left in the spool to retry"
+    );
+}
+
+#[test]
+fn a_replayed_older_renewal_is_refused_and_the_newer_token_stays() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    let (older, older_claims) = mint_for(
+        &fleet.root,
+        &fleet.b,
+        &TestClock::new(Utc::now() - Duration::days(10)),
+    );
+    let (newer, newer_claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    assert!(older_claims.exp < newer_claims.exp);
+
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &newer_claims, &newer);
+    assert_eq!(deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 4).delivered, 1);
+    let installed = token_bytes(&fleet.b);
+    assert_eq!(String::from_utf8_lossy(&installed).trim(), newer);
+
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &older_claims, &older);
+    let report = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 5);
+    assert_eq!(report.rejected, 1, "{report:?}");
+    assert_eq!(token_bytes(&fleet.b), installed, "renewal #2 stays on disk");
+    let refused = refused_rows(&fleet.b);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["reason"], json!("TOKEN_NOT_NEWER"));
+    assert_eq!(renewed_rows(&fleet.b).len(), 1);
+}
+
+#[test]
+fn ingress_refuses_a_prev_root_signed_renewal() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    // Minted by the root that is about to be retired, then the root rotates.
+    let (old_root_signed, claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    keys::stage_root(&fleet.root, &SystemClock, false).unwrap();
+    keys::promote_root(&fleet.root, &SystemClock).unwrap();
+    let dest = fleet.b.root().join("mesh/fleet");
+    for name in ["root.pub", "root.pub.next", "root.pub.prev"] {
+        let _ = fs::remove_file(dest.join(name));
+        let src = fleet.root.root().join("mesh/fleet").join(name);
+        if src.exists() {
+            fs::copy(&src, dest.join(name)).unwrap();
+        }
+    }
+    assert!(dest.join("root.pub.prev").exists(), "B holds the retired root");
+    let before = token_bytes(&fleet.b);
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims, &old_root_signed);
+
+    let report = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 6);
+    assert_eq!(report.rejected, 1, "{report:?}");
+    assert_eq!(token_bytes(&fleet.b), before, "B's token is byte-identical");
+    assert_eq!(refused_rows(&fleet.b)[0]["reason"], json!("TOKEN_ISSUER_RETIRED"));
+    assert!(renewed_rows(&fleet.b).is_empty());
+}
+
+#[test]
+fn ingress_refuses_a_renewal_note_with_no_token_in_refs() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    let (token, claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    let mut note = renewal::renewal_note(&claims, &token, Utc::now());
+    note.refs = json!({"token_renewal": {"exp": claims.exp}});
+    notes_wire::spool_note(&fleet.root, &cfg_root, &root_gw, &fleet.gw_b, note).unwrap();
+    let before = token_bytes(&fleet.b);
+
+    let report = deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 7);
+    assert_eq!(report.rejected, 1, "{report:?}");
+    assert_eq!(token_bytes(&fleet.b), before, "B's token is byte-identical");
+    let refused = refused_rows(&fleet.b);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["reason"], json!("malformed"));
+    assert!(peer_note_files(&fleet.b).is_empty());
+}
+
+#[test]
+fn ingress_delivered_ack_stamps_the_root_ledger() {
+    let (fleet, root_gw) = ingress_fleet();
+    let cfg_root = cfg_for(&fleet.root);
+    let (token, claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    renewal::ledger_save(
+        &fleet.root,
+        &renewal::RenewalLedgerEntry {
+            gateway_id: fleet.gw_b.clone(),
+            exp: claims.exp,
+            issued_at: claims.issued_at,
+            sent_at: Utc::now(),
+            delivered_at: None,
+        },
+    )
+    .unwrap();
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims, &token);
+
+    assert_eq!(deliver(&fleet.root, &cfg_root, &fleet.gw_b, &fleet.b, 8).delivered, 1);
+    let entry = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
+    assert!(entry.delivered_at.is_some(), "{entry:?}");
+}
+
+#[test]
+fn ingress_handle_ack_delivered_stamps_the_root_ledger() {
+    // The live link path: the receiver acks over the wire and the sender's
+    // `handle_ack` archives the note.
+    let (fleet, root_gw) = ingress_fleet();
+    let (token, claims) = mint_for(&fleet.root, &fleet.b, &SystemClock);
+    renewal::ledger_save(
+        &fleet.root,
+        &renewal::RenewalLedgerEntry {
+            gateway_id: fleet.gw_b.clone(),
+            exp: claims.exp,
+            issued_at: claims.issued_at,
+            sent_at: Utc::now(),
+            delivered_at: None,
+        },
+    )
+    .unwrap();
+    spool_renewal(&fleet.root, &root_gw, &fleet.gw_b, &claims, &token);
+    let trace_id = renewal::renewal_note_id(&fleet.gw_b, claims.exp);
+    assert!(notes_wire::handle_ack(&fleet.root, &fleet.gw_b, &trace_id, "delivered").unwrap());
+    let entry = renewal::ledger_load(&fleet.root, &fleet.gw_b).unwrap();
+    assert!(entry.delivered_at.is_some(), "{entry:?}");
+}

@@ -273,6 +273,59 @@ async fn publisher_reloads_the_gateway_token_and_held_roots_each_tick() {
 }
 
 #[tokio::test]
+async fn a_token_change_on_disk_is_re_signed_on_the_next_tick() {
+    // A pushed renewal lands on disk between ticks; the next tick, well inside
+    // row_resign_secs, must re-sign the row with the new token.
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = signed_publisher_fixture(tmp.path(), None);
+    let identity = keys::gateway_identity(&fixture.home, false).unwrap();
+    let pubkey = keys::gateway_public_key_b64(&fixture.home).unwrap();
+    let past = keys::TestClock::new(Utc::now() - chrono::Duration::days(61));
+    let old_token =
+        keys::enroll_gateway_token(&fixture.home, &identity.gateway_id, &pubkey, &past).unwrap();
+    keys::install_gateway_token(&fixture.home, &old_token, &past).unwrap();
+    let exposure = ManualExposure::new(Some("wss://renewed.example.test:7787".to_string()));
+    let mut publisher = ExposurePublisher::new(fixture.row.clone()).with_signing(
+        RowSigningContext::from_config(&fixture.home, &fixture.cfg),
+    );
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    assert!(
+        publisher
+            .tick(&fixture.registry, &exposure, t0)
+            .await
+            .unwrap()
+            .resigned
+    );
+    let row = fixture.registry.discover_unverified(&fixture.fleet_id).await.unwrap().remove(0);
+    assert_eq!(row.row_token.as_deref(), Some(old_token.as_str()));
+
+    let new_token =
+        keys::enroll_gateway_token(&fixture.home, &identity.gateway_id, &pubkey, &SystemClock)
+            .unwrap();
+    keys::install_gateway_token_guarded(
+        &fixture.home,
+        &new_token,
+        &SystemClock,
+        keys::InstallGuard::Auto,
+    )
+    .unwrap();
+    let tick = publisher
+        .tick(
+            &fixture.registry,
+            &exposure,
+            t0 + chrono::Duration::seconds(1),
+        )
+        .await
+        .unwrap();
+    assert!(tick.resigned, "a token change forces a re-sign inside the cadence");
+    let row = fixture.registry.discover_unverified(&fixture.fleet_id).await.unwrap().remove(0);
+    assert_eq!(row.row_token.as_deref(), Some(new_token.as_str()));
+    let parsed = writer_verdict(&fixture.home, &row).1.unwrap();
+    assert_eq!(parsed.row_token_sha256, sha256_hex(new_token.as_bytes()));
+    assert_eq!(writer_verdict(&fixture.home, &row).0, RowVerdict::ValidSigned);
+}
+
+#[tokio::test]
 async fn restarted_publisher_signs_the_registrys_original_created_at() {
     let tmp = tempfile::tempdir().unwrap();
     let fixture = signed_publisher_fixture(tmp.path(), None);

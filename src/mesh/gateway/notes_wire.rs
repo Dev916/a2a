@@ -5,6 +5,7 @@ use crate::mesh::{
     feed,
     keys::{self, SystemClock},
     registry::{self, Registry, WorkOwner, WorkPatch, WorkStatus},
+    renewal,
     row_mark::RowMarkStore,
     row_sig::RowVerifyCfg,
     peer_dir, scan_or_refuse,
@@ -176,6 +177,7 @@ pub fn deliver_spooled_once<R: Rng + ?Sized>(
         match receive_note(receiver, cfg, &envelope)? {
             NoteAck::Delivered => {
                 archive(sender, &path, "sent", to_gateway)?;
+                note_renewal_delivered(sender, &envelope);
                 log_note_action(
                     sender,
                     &envelope.from_gateway,
@@ -188,6 +190,7 @@ pub fn deliver_spooled_once<R: Rng + ?Sized>(
             }
             NoteAck::Duplicate => {
                 archive(sender, &path, "sent", to_gateway)?;
+                note_renewal_delivered(sender, &envelope);
                 log_note_action(
                     sender,
                     &envelope.from_gateway,
@@ -231,6 +234,7 @@ pub fn handle_ack(
         "delivered" => {
             archive(sender, &path, "sent", to_gateway)?;
             record_result_delivery_ack(sender, &envelope, "delivered");
+            note_renewal_delivered(sender, &envelope);
             log_note_action(
                 sender,
                 &envelope.from_gateway,
@@ -364,6 +368,9 @@ pub fn receive_note(
             code: "ingress_refused".to_string(),
         });
     }
+    if envelope.note.kind == renewal::TOKEN_RENEWAL_KIND {
+        return receive_token_renewal(home, envelope, note_id);
+    }
     if envelope.note.kind == directive::DIRECTIVE_KIND {
         let pending = match directive::decode_transport_note(
             home,
@@ -446,6 +453,87 @@ pub fn receive_note(
         "delivered",
     );
     Ok(NoteAck::Delivered)
+}
+
+/// A root-pushed token renewal: install it through the guarded install (every
+/// check runs before `gw.token` is written) and never write it to an inbox.
+/// Runs inside the link session, so nothing async and no registry here; the
+/// exposure publisher re-signs the row on its next tick (the token hash is a
+/// signed field).
+fn receive_token_renewal(
+    home: &A2aHome,
+    envelope: &SpooledNote,
+    note_id: &str,
+) -> Result<NoteAck, AppError> {
+    let installed = match renewal::renewal_token(&envelope.note) {
+        None => Err("malformed".to_string()),
+        Some(token) => keys::install_gateway_token_guarded(
+            home,
+            token,
+            &SystemClock,
+            keys::InstallGuard::Auto,
+        )
+        .map_err(|err| err.code.to_string()),
+    };
+    match installed {
+        Ok(installed) => {
+            remember_delivered(home, &envelope.from_gateway, note_id)?;
+            super::append_gateway_row(
+                home,
+                &json!({
+                    "ts": Utc::now(),
+                    "kind": "token_renewed",
+                    "self": false,
+                    "exp": installed.claims.exp,
+                    "from_gateway": envelope.from_gateway,
+                }),
+            );
+            log_note_action(
+                home,
+                &envelope.from_gateway,
+                &envelope.to_gateway,
+                &envelope.to_peer,
+                &envelope.trace_id,
+                "delivered",
+            );
+            Ok(NoteAck::Delivered)
+        }
+        Err(reason) => {
+            super::append_gateway_row(
+                home,
+                &json!({
+                    "ts": Utc::now(),
+                    "kind": "note",
+                    "trace_id": envelope.trace_id,
+                    "from_gateway": envelope.from_gateway,
+                    "to_gateway": envelope.to_gateway,
+                    "to_peer": envelope.to_peer,
+                    "action": "ingress_refused",
+                    "reason": reason,
+                }),
+            );
+            Ok(NoteAck::Rejected {
+                code: "ingress_refused".to_string(),
+            })
+        }
+    }
+}
+
+/// The root learns a member installed (or already held) the renewal it sent.
+fn note_renewal_delivered(sender: &A2aHome, envelope: &SpooledNote) {
+    if envelope.note.kind != renewal::TOKEN_RENEWAL_KIND {
+        return;
+    }
+    let Some(exp) = envelope
+        .note
+        .refs
+        .get("token_renewal")
+        .and_then(|refs| refs.get("exp"))
+        .and_then(serde_json::Value::as_i64)
+    else {
+        return;
+    };
+    renewal::ledger_mark_delivered(sender, &envelope.to_gateway, exp, Utc::now());
 }
 
 fn receive_work_offer(

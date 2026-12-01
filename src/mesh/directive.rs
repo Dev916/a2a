@@ -699,6 +699,19 @@ pub(crate) fn store_pending(
     Ok(PendingStore::Stored)
 }
 
+/// Drop a directive's pending file once its terminal (refused) outcome has
+/// been spooled. Already gone is `Ok`: the removal is idempotent.
+pub(crate) fn remove_pending(home: &A2aHome, directive_id: &str) -> Result<(), AppError> {
+    ulid::Ulid::from_string(directive_id)
+        .map_err(|_| schema_invalid("directive_id must be a ULID"))?;
+    let path = pending_dir(home).join(format!("{directive_id}{PENDING_SUFFIX}"));
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_err("removing pending directive", error)),
+    }
+}
+
 fn validate_shape(directive: &Directive) -> Result<(), AppError> {
     ulid::Ulid::from_string(&directive.directive_id)
         .map_err(|_| schema_invalid("directive_id must be a ULID"))?;
@@ -918,6 +931,27 @@ mod tests {
             refs: json!({ (DIRECTIVE_OUTCOME_REF): DirectiveOutcome::acted(directive_id) }),
             extra: serde_json::Map::new(),
         }
+    }
+
+    #[test]
+    fn remove_pending_removes_only_that_directive_and_is_idempotent() {
+        let (_tmp, home) = marker_home();
+        let mut kept = sent_fixture("gw-b");
+        kept.sig = keys::b64_encode(&[0_u8; 64]);
+        let mut gone = sent_fixture("gw-b");
+        gone.sig = kept.sig.clone();
+        store_pending(&home, &kept).unwrap();
+        store_pending(&home, &gone).unwrap();
+
+        remove_pending(&home, &gone.directive_id).unwrap();
+        let left = fs::read_dir(pending_dir(&home))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(left, vec![format!("{}{PENDING_SUFFIX}", kept.directive_id)]);
+        // Already gone is fine; a non-ULID id never touches the filesystem.
+        remove_pending(&home, &gone.directive_id).unwrap();
+        assert!(remove_pending(&home, "../../etc/passwd").is_err());
     }
 
     #[test]

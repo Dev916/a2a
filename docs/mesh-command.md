@@ -48,6 +48,11 @@ a2a mesh command revoke <sender-gateway-id>
 Verify the gateway id and its owner out of band before granting it. A grant is
 coarse in v1: it covers all session directives from that gateway until revoked.
 
+A directive refused for lack of a grant is dropped; after granting, ask the
+sender to send it again. The same holds for any other refusal (bad signature,
+harness class): the receiver removes the pending directive once its refused
+outcome is spooled back to the sender, so a later grant never resurrects it.
+
 ## Send a directive
 
 Prefer a file or stdin so instruction text does not appear in the process table:

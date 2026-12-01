@@ -363,10 +363,14 @@ fn archive_unread_notes(home: &A2aHome, id: &PeerId, notes: &[InjectNote]) -> Re
     Ok(())
 }
 
+/// `outcomes` entries are `(sender gateway, outcome, consume)`. `consume` is
+/// true for a refusal of any reason except `Duplicate`: a refusal is terminal
+/// (a2a-dgz), so its pending file is removed once the outcome is spooled and a
+/// later grant cannot resurrect it.
 #[derive(Default)]
 struct PendingDirectives {
     imperatives: Vec<Directive>,
-    outcomes: Vec<(String, DirectiveOutcome)>,
+    outcomes: Vec<(String, DirectiveOutcome, bool)>,
 }
 
 fn pending_directives(home: &A2aHome) -> Result<PendingDirectives, AppError> {
@@ -388,16 +392,17 @@ fn pending_directives(home: &A2aHome) -> Result<PendingDirectives, AppError> {
             Verdict::Imperative(directive) => {
                 batch
                     .outcomes
-                    .push((from, DirectiveOutcome::acted(&directive_id)));
+                    .push((from, DirectiveOutcome::acted(&directive_id), false));
                 batch.imperatives.push(directive);
             }
             Verdict::Refused { reason, .. } => {
-                let outcome = if reason == RefusedReason::Duplicate {
-                    DirectiveOutcome::acted(directive_id)
-                } else {
+                let consume = reason != RefusedReason::Duplicate;
+                let outcome = if consume {
                     DirectiveOutcome::refused(directive_id, reason)
+                } else {
+                    DirectiveOutcome::acted(directive_id)
                 };
-                batch.outcomes.push((from, outcome));
+                batch.outcomes.push((from, outcome, consume));
             }
         }
     }
@@ -407,10 +412,15 @@ fn pending_directives(home: &A2aHome) -> Result<PendingDirectives, AppError> {
 fn post_directive_outcomes(
     home: &A2aHome,
     cfg: &Config,
-    outcomes: &[(String, DirectiveOutcome)],
+    outcomes: &[(String, DirectiveOutcome, bool)],
 ) -> Result<(), AppError> {
-    for (to_gateway, outcome) in outcomes {
+    for (to_gateway, outcome, consume) in outcomes {
         directive::post_outcome(home, cfg, to_gateway, outcome)?;
+        // Only after the outcome is durably spooled: a crash or spool error
+        // before this point leaves the pending file for the next pass.
+        if *consume {
+            directive::remove_pending(home, &outcome.directive_id)?;
+        }
     }
     Ok(())
 }
@@ -752,7 +762,31 @@ mod tests {
         expected_ambient: String,
     }
 
+    /// A home with one stored pending directive and one ordinary unread note,
+    /// before any inject pass has run.
+    struct Staged {
+        tmp: tempfile::TempDir,
+        home: A2aHome,
+        id: PeerId,
+        ts: DateTime<Utc>,
+        directive: Directive,
+        expected_ambient: String,
+    }
+
     fn inject_fixture(granted: bool, tamper_signature: bool, class: DirectiveClass) -> InjectFixture {
+        let staged = stage(granted, tamper_signature, class);
+        let cfg = crate::config::load(&staged.home).unwrap().0;
+        let digest = inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap().unwrap();
+
+        InjectFixture {
+            _tmp: staged.tmp,
+            digest,
+            directive: staged.directive,
+            expected_ambient: staged.expected_ambient,
+        }
+    }
+
+    fn stage(granted: bool, tamper_signature: bool, class: DirectiveClass) -> Staged {
         let tmp = tempfile::tempdir().unwrap();
         let home = A2aHome::resolve(Some(tmp.path())).unwrap();
         let target = keys::gateway_identity(&home, false).unwrap().gateway_id;
@@ -838,15 +872,36 @@ mod tests {
             0,
             0,
         );
-        let cfg = crate::config::load(&home).unwrap().0;
-        let digest = inject(&home, &cfg, &id, ts).unwrap().unwrap();
 
-        InjectFixture {
-            _tmp: tmp,
-            digest,
+        Staged {
+            tmp,
+            home,
+            id,
+            ts,
             directive,
             expected_ambient,
         }
+    }
+
+    fn pending_file(home: &A2aHome, directive: &Directive) -> std::path::PathBuf {
+        home.root()
+            .join("mesh/directives/pending")
+            .join(format!("{}.directive.json", directive.directive_id))
+    }
+
+    fn pending_count(home: &A2aHome) -> usize {
+        match fs::read_dir(home.root().join("mesh/directives/pending")) {
+            Ok(entries) => entries.count(),
+            Err(_) => 0,
+        }
+    }
+
+    fn audit_lines(home: &A2aHome) -> Vec<Value> {
+        fs::read_to_string(home.root().join("mesh/command-audit.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     #[test]
@@ -897,5 +952,80 @@ mod tests {
         assert!(!fixture.digest.contains(IMPERATIVE_HEADING), "{}", fixture.digest);
         assert!(!fixture.digest.contains(INSTRUCTION), "{}", fixture.digest);
         assert_eq!(fixture.digest, fixture.expected_ambient);
+    }
+    #[test]
+    fn an_ungranted_refusal_removes_the_pending_file_and_a_later_grant_does_not_resurrect_it() {
+        let staged = stage(false, false, DirectiveClass::Session);
+        let cfg = crate::config::load(&staged.home).unwrap().0;
+        assert!(pending_file(&staged.home, &staged.directive).exists());
+
+        inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap();
+        assert_eq!(pending_count(&staged.home), 0);
+
+        let mut grants = CommandGrants::load(&staged.home).unwrap();
+        grants.grant(&staged.directive.from);
+        grants.save(&staged.home).unwrap();
+        let digest = inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap();
+        assert!(digest.is_none(), "{digest:?}");
+        assert_eq!(audit_lines(&staged.home).len(), 1);
+    }
+
+    #[test]
+    fn a_bad_signature_refusal_is_consumed_too() {
+        let staged = stage(true, true, DirectiveClass::Session);
+        let cfg = crate::config::load(&staged.home).unwrap().0;
+
+        let digest = inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap().unwrap();
+        assert!(!digest.contains(IMPERATIVE_HEADING), "{digest}");
+        assert_eq!(pending_count(&staged.home), 0);
+        let audit = audit_lines(&staged.home);
+        assert_eq!(audit.len(), 1, "{audit:?}");
+        assert_eq!(audit[0]["reason"], "DIRECTIVE_BAD_SIGNATURE");
+    }
+
+    #[test]
+    fn a_duplicate_verdict_does_not_remove_the_pending_file() {
+        let staged = stage(true, false, DirectiveClass::Session);
+        let cfg = crate::config::load(&staged.home).unwrap().0;
+
+        let digest = inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap().unwrap();
+        assert!(digest.contains(IMPERATIVE_HEADING), "{digest}");
+        // Imperative handling is unchanged: the pending file stays.
+        assert!(pending_file(&staged.home, &staged.directive).exists());
+
+        // The next pass sees it again as a Duplicate; that is not terminal.
+        let again = inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap();
+        assert!(again.is_none(), "{again:?}");
+        assert!(pending_file(&staged.home, &staged.directive).exists());
+        let audit = audit_lines(&staged.home);
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert_eq!(audit[1]["reason"], "DIRECTIVE_DUPLICATE");
+    }
+
+    #[test]
+    fn the_pending_file_survives_when_the_outcome_cannot_be_spooled() {
+        let staged = stage(false, false, DirectiveClass::Session);
+        let cfg = crate::config::load(&staged.home).unwrap().0;
+        // A regular file where the outbound spool directory belongs: the
+        // refused outcome cannot be spooled.
+        let outbound = staged.home.root().join("mesh/outbound");
+        fs::create_dir_all(outbound.parent().unwrap()).unwrap();
+        fs::write(&outbound, b"not a directory").unwrap();
+
+        assert!(inject(&staged.home, &cfg, &staged.id, staged.ts).is_err());
+        assert!(pending_file(&staged.home, &staged.directive).exists());
+
+        // Once the spool is writable again the next pass re-evaluates the
+        // directive, spools its outcome and only then consumes it.
+        fs::remove_file(&outbound).unwrap();
+        inject(&staged.home, &cfg, &staged.id, staged.ts).unwrap();
+        assert_eq!(pending_count(&staged.home), 0);
+        let audit = audit_lines(&staged.home);
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert!(audit.iter().all(|row| row["reason"] == "DIRECTIVE_UNGRANTED"));
+        let spooled = fs::read_dir(outbound.join(&staged.directive.from))
+            .unwrap()
+            .count();
+        assert_eq!(spooled, 1);
     }
 }

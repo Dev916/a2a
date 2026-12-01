@@ -384,6 +384,22 @@ fn an_ungranted_directive_renders_no_imperative_content_and_is_audited_refused()
     assert_eq!(rows[0]["reason"], "DIRECTIVE_UNGRANTED");
     assert_eq!(rows[0]["from_gateway"], fleet.gw_b);
     assert_eq!(rows[0]["to_gateway"], fleet.gw_a);
+
+    // a2a-dgz: the refusal is terminal.
+    let pending = fleet.b.root().join("mesh/directives/pending");
+    assert!(!pending.exists() || fs::read_dir(&pending).unwrap().next().is_none());
+    grant(&fleet.b, &fleet.gw_a);
+    let digest = inject_digest(&fleet.b, B_SESSION);
+    assert!(!digest.contains(IMPERATIVE_HEADING), "{digest}");
+    assert!(!digest.contains(INSTRUCTION), "{digest}");
+    let audit = run(&fleet.b, &["mesh", "command", "log"]);
+    assert_eq!(audit.matches(directive.directive_id.as_str()).count(), 1, "{audit}");
+    // Re-sending after the grant works.
+    let resent = send_directive(&fleet.a, &fleet.gw_b, INSTRUCTION);
+    assert_eq!(deliver(&fleet.a, &cfg_a, &fleet.gw_b, &fleet.b, 203).delivered, 1);
+    let digest = inject_digest(&fleet.b, B_SESSION);
+    assert!(digest.contains(IMPERATIVE_HEADING), "{digest}");
+    assert_ne!(resent.directive_id, directive.directive_id);
 }
 
 fn refused_actions(home: &A2aHome) -> Vec<String> {

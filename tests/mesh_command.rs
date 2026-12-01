@@ -169,3 +169,94 @@ fn log_prints_the_directive_audit_log() {
         .stdout(predicate::str::contains("01KTESTDIRECTIVE"))
         .stdout(predicate::str::contains("\"verdict\":\"imperative\""));
 }
+
+#[test]
+fn send_json_returns_the_directive_and_logs_a_directive_sent_row() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, gateway_id) = enrolled_home(tmp.path());
+    let f = tmp.path().join("i.txt");
+    fs::write(&f, "\ninspect the failing build\nmore").unwrap();
+    let out = cli(tmp.path())
+        .args(["--json", "mesh", "command", "send", "--to", "gw-target-b", "--instruction-file"])
+        .arg(&f)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let id = v["data"]["directive_id"].as_str().unwrap();
+    assert_eq!(id.len(), 26);
+    assert_eq!(v["data"]["from"], gateway_id);
+    assert_eq!(v["data"]["to"], "gw-target-b");
+    assert_eq!(v["data"]["class"], "session");
+    assert!(v["data"]["ts"].is_string());
+    let rows: Vec<serde_json::Value> =
+        fs::read_to_string(home.root().join("mesh/gateway/gateway.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+    let sent: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "directive_sent")
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["directive_id"], id);
+    assert_eq!(sent[0]["from_gateway"], gateway_id);
+    assert_eq!(sent[0]["to_gateway"], "gw-target-b");
+    assert_eq!(sent[0]["class"], "session");
+    assert_eq!(sent[0]["preview"], "inspect the failing build");
+}
+
+#[test]
+fn send_human_output_is_one_directive_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    enrolled_home(tmp.path());
+    cli(tmp.path())
+        .args(["mesh", "command", "send", "--to", "gw-target-b", "--instruction", "hello"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::is_match(r"^directive [0-9A-HJKMNP-TV-Z]{26} → gw-target-b\n$")
+                .unwrap(),
+        );
+}
+
+#[test]
+fn send_with_a_secret_looking_first_line_still_spools_and_redacts_the_preview() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, _) = enrolled_home(tmp.path());
+    let f = tmp.path().join("i.txt");
+    fs::write(&f, "OPENAI_API_KEY=sk-live-0123456789abcdefghijklmnop\nrest").unwrap();
+    let out = cli(tmp.path())
+        .args(["--json", "mesh", "command", "send", "--to", "gw-target-b", "--instruction-file"])
+        .arg(&f)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let id = v["data"]["directive_id"].as_str().unwrap().to_string();
+    let rows = fs::read_to_string(home.root().join("mesh/gateway/gateway.jsonl")).unwrap();
+    let row: serde_json::Value = rows
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|r| r["kind"] == "directive_sent")
+        .unwrap();
+    assert_eq!(row["directive_id"], id.as_str());
+    assert_eq!(row["preview"], "<redacted>");
+    assert!(!rows.contains("sk-live"));
+
+    let paths = fs::read_dir(home.root().join("mesh/outbound/gw-target-b"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1, "the directive itself is still spooled");
+    let spooled = notes_wire::read_spooled(&paths[0]).unwrap();
+    let directive: Directive =
+        serde_json::from_value(spooled.note.refs["directive"].clone()).unwrap();
+    assert_eq!(directive.directive_id, id);
+    assert!(directive.instruction.starts_with("OPENAI_API_KEY=sk-live-"));
+}

@@ -279,7 +279,20 @@ fn run_command(
             );
             directive::sign(&mut directive, &signing_key)?;
             directive::spool(home, cfg, &directive)?;
-            Ok(Outcome::from(Value::Null))
+            crate::mesh::gateway::append_gateway_row(home, &directive::sent_row(&directive));
+            if json_mode {
+                return Ok(Outcome::from(json!({
+                    "directive_id": directive.directive_id,
+                    "from": directive.from,
+                    "to": directive.target,
+                    "class": directive.class,
+                    "ts": directive.ts,
+                })));
+            }
+            Ok(Outcome::from(Value::String(format!(
+                "directive {} → {}",
+                directive.directive_id, directive.target
+            ))))
         }
         MeshCommandCmd::Log => command_log(home),
     }

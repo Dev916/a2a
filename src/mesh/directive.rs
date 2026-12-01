@@ -17,6 +17,10 @@ use std::path::PathBuf;
 
 pub const DIRECTIVE_KIND: &str = "directive";
 pub(crate) const DIRECTIVE_SCHEMA_INVALID: &str = "DIRECTIVE_SCHEMA_INVALID";
+pub const DIRECTIVE_SENT_KIND: &str = "directive_sent";
+pub const DIRECTIVE_OUTCOME_KIND: &str = "directive_outcome";
+pub const PREVIEW_MAX_CHARS: usize = 120;
+const PREVIEW_REDACTED: &str = "<redacted>";
 
 const DIRECTIVE_REF: &str = "directive";
 const PENDING_SUFFIX: &str = ".directive.json";
@@ -265,6 +269,32 @@ fn append_verdict(
 
 fn command_audit_path(home: &A2aHome) -> PathBuf {
     home.root().join("mesh").join(COMMAND_AUDIT_FILE)
+}
+
+/// First non-blank line of an instruction, trimmed and capped at
+/// `PREVIEW_MAX_CHARS` chars; a line the secret scan refuses becomes
+/// `<redacted>`. Only the logged preview is redacted, never the directive.
+pub fn preview(instruction: &str) -> String {
+    let Some(line) = instruction.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    if scan_or_refuse(line, "SECRET_IN_NOTE").is_err() {
+        return PREVIEW_REDACTED.to_string();
+    }
+    line.chars().take(PREVIEW_MAX_CHARS).collect()
+}
+
+/// The sender-side `directive_sent` row for `mesh/gateway/gateway.jsonl`.
+pub fn sent_row(d: &Directive) -> Value {
+    json!({
+        "ts": d.ts,
+        "kind": DIRECTIVE_SENT_KIND,
+        "directive_id": d.directive_id,
+        "from_gateway": d.from,
+        "to_gateway": d.target,
+        "class": d.class,
+        "preview": preview(&d.instruction),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,6 +668,21 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn preview_is_the_first_non_empty_line_capped() {
+        assert_eq!(preview("\n\n  inspect the build  \nsecond"), "inspect the build");
+        let long = "x".repeat(300);
+        assert_eq!(preview(&long).chars().count(), PREVIEW_MAX_CHARS);
+        assert_eq!(preview("   \n\t\n"), "");
+    }
+
+    #[test]
+    fn preview_redacts_a_secret_looking_line() {
+        let secret = "OPENAI_API_KEY=sk-live-0123456789abcdefghijklmnop";
+        assert!(scan_or_refuse(secret, "SECRET_IN_NOTE").is_err());
+        assert_eq!(preview(&format!("{secret}\nrest")), "<redacted>");
+    }
 
     struct EnrolledSigner {
         _tmp: tempfile::TempDir,

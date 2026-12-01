@@ -2573,6 +2573,21 @@ fn token_expiry_warning(days_remaining: i64) -> Option<&'static str> {
     }
 }
 
+/// Best-effort append of one row to `mesh/gateway/gateway.jsonl`; errors are
+/// swallowed (like `notes_wire::log_note_action`) so logging never fails a command.
+pub fn append_gateway_row(home: &A2aHome, row: &Value) {
+    let dir = home.root().join("mesh").join("gateway");
+    if crate::home::create_dir_0700(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = crate::exec::open_append_0600(&dir.join(GATEWAY_JSONL)) {
+        if let Ok(mut bytes) = serde_json::to_vec(row) {
+            bytes.push(b'\n');
+            let _ = std::io::Write::write_all(&mut f, &bytes);
+        }
+    }
+}
+
 fn write_jsonl(root: &Path, value: Value) {
     if let Ok(mut f) = crate::exec::open_append_0600(&root.join(GATEWAY_JSONL)) {
         let mut bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());

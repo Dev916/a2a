@@ -2712,6 +2712,7 @@ mod tests {
             "row_resign_secs",
             "max_accepted_row_resign_secs",
             "rotation_soak_secs",
+            "token_renew_days",
         ] {
             assert!(crate::config::MESH_GATEWAY_FIELDS.contains(&field));
         }

@@ -484,6 +484,7 @@ fn mesh_gateway_hardening_keys_layer_and_warn_on_unknown_siblings() {
         "row_resign_secs",
         "max_accepted_row_resign_secs",
         "rotation_soak_secs",
+        "token_renew_days",
     ] {
         assert!(
             MESH_GATEWAY_FIELDS.contains(&field),
@@ -588,6 +589,39 @@ fn mesh_gateway_hardening_keys_layer_and_warn_on_unknown_siblings() {
             .contains("A2A_MESH_GATEWAY_REQUIRE_SIGNED_ROWS"),
         "{e}"
     );
+}
+
+#[test]
+fn token_renew_days_defaults_to_30_and_layers_from_toml_and_env() {
+    assert!(
+        a2a::config::MESH_GATEWAY_FIELDS.contains(&"token_renew_days"),
+        "mesh.gateway.token_renew_days must be reported by config show --origin"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let v = show(tmp.path(), &[], true);
+    assert_eq!(v["data"]["mesh"]["gateway"]["token_renew_days"], 30);
+    assert_eq!(
+        v["data"]["origins"]["mesh.gateway.token_renew_days"],
+        "default"
+    );
+
+    std::fs::write(
+        tmp.path().join("config.toml"),
+        "[mesh.gateway]\ntoken_renew_days = 45\n",
+    )
+    .unwrap();
+    let v = show(tmp.path(), &[], true);
+    assert_eq!(v["data"]["mesh"]["gateway"]["token_renew_days"], 45);
+    assert_eq!(v["data"]["origins"]["mesh.gateway.token_renew_days"], "file");
+
+    let v = show(
+        tmp.path(),
+        &[("A2A_MESH_GATEWAY_TOKEN_RENEW_DAYS", "0")],
+        true,
+    );
+    assert_eq!(v["data"]["mesh"]["gateway"]["token_renew_days"], 0);
+    assert_eq!(v["data"]["origins"]["mesh.gateway.token_renew_days"], "env");
 }
 
 #[test]

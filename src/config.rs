@@ -79,6 +79,9 @@ pub const DEFAULT_MESH_GATEWAY_REQUIRE_SIGNED_ROWS: bool = false;
 pub const DEFAULT_MESH_GATEWAY_ROW_RESIGN_SECS: u64 = 86_400;
 pub const DEFAULT_MESH_GATEWAY_MAX_ACCEPTED_ROW_RESIGN_SECS: u64 = 604_800;
 pub const DEFAULT_MESH_GATEWAY_ROTATION_SOAK_SECS: u64 = 3_600;
+/// A token with `days_remaining <= token_renew_days` is due for renewal; `0`
+/// turns automatic renewal off (the manual commands still work).
+pub const DEFAULT_MESH_GATEWAY_TOKEN_RENEW_DAYS: u64 = 30;
 pub const DEFAULT_MESH_GATEWAY_REGISTRY_TIMEOUT_SECS: u64 = 10;
 pub const DEFAULT_MESH_GATEWAY_REPLICATION_POLL_SECS: u64 = 5;
 pub const DEFAULT_MESH_GATEWAY_OUTBOUND_RETRY_MAX_SECS: u64 = 1920;
@@ -220,7 +223,7 @@ pub const MESH_WORK_FIELDS: [&str; 10] = [
 ];
 
 /// Every `[mesh.gateway]` key, in the order `config show --origin` reports them.
-pub const MESH_GATEWAY_FIELDS: [&str; 15] = [
+pub const MESH_GATEWAY_FIELDS: [&str; 16] = [
     "listen_port",
     "expose",
     "endpoint_url",
@@ -236,6 +239,7 @@ pub const MESH_GATEWAY_FIELDS: [&str; 15] = [
     "row_resign_secs",
     "max_accepted_row_resign_secs",
     "rotation_soak_secs",
+    "token_renew_days",
 ];
 
 /// Every `[mesh.limits]` key, in the order `config show --origin` reports them.
@@ -570,6 +574,7 @@ pub struct MeshGatewayConfig {
     pub row_resign_secs: u64,
     pub max_accepted_row_resign_secs: u64,
     pub rotation_soak_secs: u64,
+    pub token_renew_days: u64,
 }
 
 impl Default for MeshGatewayConfig {
@@ -591,6 +596,7 @@ impl Default for MeshGatewayConfig {
             max_accepted_row_resign_secs:
                 DEFAULT_MESH_GATEWAY_MAX_ACCEPTED_ROW_RESIGN_SECS,
             rotation_soak_secs: DEFAULT_MESH_GATEWAY_ROTATION_SOAK_SECS,
+            token_renew_days: DEFAULT_MESH_GATEWAY_TOKEN_RENEW_DAYS,
         }
     }
 }
@@ -1501,6 +1507,7 @@ fn apply_mesh_gateway_toml(
             gw.max_accepted_row_resign_secs = want_u64(dotted, v)?
         }
         "rotation_soak_secs" => gw.rotation_soak_secs = want_u64(dotted, v)?,
+        "token_renew_days" => gw.token_renew_days = want_u64(dotted, v)?,
         _ => unreachable!("field membership checked by caller"),
     }
     Ok(())
@@ -1910,6 +1917,7 @@ fn apply_mesh_gateway_str(
             gw.max_accepted_row_resign_secs = parse_u64_str(key, s)?
         }
         "rotation_soak_secs" => gw.rotation_soak_secs = parse_u64_str(key, s)?,
+        "token_renew_days" => gw.token_renew_days = parse_u64_str(key, s)?,
         _ => unreachable!("field membership fixed by MESH_GATEWAY_FIELDS"),
     }
     Ok(())

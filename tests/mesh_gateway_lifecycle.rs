@@ -31,6 +31,7 @@ fn mesh_gateway_config_surface_is_pinned_and_originated() {
         "row_resign_secs",
         "max_accepted_row_resign_secs",
         "rotation_soak_secs",
+        "token_renew_days",
     ] {
         assert!(a2a::config::MESH_GATEWAY_FIELDS.contains(&field));
     }

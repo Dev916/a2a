@@ -52,6 +52,7 @@ const AMBIENT_NOTE_ID: &str = "01K3KV00000000000000009001";
 
 struct Fleet {
     _tmp: tempfile::TempDir,
+    root: A2aHome,
     a: A2aHome,
     b: A2aHome,
     gw_a: String,
@@ -77,11 +78,26 @@ fn fleet() -> Fleet {
     let gw_b = enroll(&root, &b);
     Fleet {
         _tmp: tmp,
+        root,
         a,
         b,
         gw_a,
         gw_b,
     }
+}
+
+/// A third enrolled home in the same fleet — a legitimate member that is not
+/// the target of A's directive.
+fn third_home(fleet: &Fleet) -> (A2aHome, String) {
+    let c = A2aHome::resolve(Some(&fleet._tmp.path().join("c"))).unwrap();
+    fs::create_dir_all(c.root().join("mesh/fleet")).unwrap();
+    fs::copy(
+        fleet.root.root().join("mesh/fleet/root.pub"),
+        c.root().join("mesh/fleet/root.pub"),
+    )
+    .unwrap();
+    let gw_c = enroll(&fleet.root, &c);
+    (c, gw_c)
 }
 
 fn enroll(root: &A2aHome, joiner: &A2aHome) -> String {
@@ -368,6 +384,83 @@ fn an_ungranted_directive_renders_no_imperative_content_and_is_audited_refused()
     assert_eq!(rows[0]["reason"], "DIRECTIVE_UNGRANTED");
     assert_eq!(rows[0]["from_gateway"], fleet.gw_b);
     assert_eq!(rows[0]["to_gateway"], fleet.gw_a);
+}
+
+fn refused_actions(home: &A2aHome) -> Vec<String> {
+    for row in gateway_rows(home, "note") {
+        if row["action"].as_str().is_some_and(|a| a.contains("outcome_refused")) {
+            eprintln!("OUTCOME_REFUSED_ROW {row}");
+        }
+    }
+    gateway_rows(home, "note")
+        .into_iter()
+        .filter_map(|r| r["action"].as_str().map(str::to_string))
+        .filter(|a| a.contains("outcome_refused"))
+        .collect()
+}
+
+#[test]
+fn a_forged_outcome_from_a_non_target_gateway_is_refused_and_records_no_row() {
+    let fleet = fleet();
+    let (c, gw_c) = third_home(&fleet);
+    let cfg_c = cfg_for(&c);
+
+    let directive = send_directive(&fleet.a, &fleet.gw_b, INSTRUCTION);
+    assert!(fleet
+        .a
+        .root()
+        .join("mesh/directives/sent")
+        .join(format!("{}.json", directive.directive_id))
+        .exists());
+
+    // C is enrolled in the same fleet but was never the target. It forges an
+    // "acted" outcome for A→B's directive id and delivers it to A.
+    directive::post_outcome(&c, &cfg_c, &fleet.gw_a, &DirectiveOutcome::acted(&directive.directive_id))
+        .unwrap();
+    let forged = deliver(&c, &cfg_c, &fleet.gw_a, &fleet.a, 401);
+    assert_eq!(forged.delivered, 1, "{forged:?}");
+
+    assert!(gateway_rows(&fleet.a, "directive_outcome").is_empty());
+    let refused = refused_actions(&fleet.a);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("wrong_sender"), "{refused:?}");
+    // The note itself still lands in A's inbox.
+    assert_eq!(outcome_notes(&fleet.a).len(), 1);
+    let note_rows = gateway_rows(&fleet.a, "note");
+    assert!(note_rows.iter().any(|r| r["from_gateway"] == gw_c && r["action"] == "delivered"));
+
+    // The forgery did not burn the marker: B's genuine outcome still records.
+    let cfg_a = cfg_for(&fleet.a);
+    let cfg_b = cfg_for(&fleet.b);
+    assert_eq!(deliver(&fleet.a, &cfg_a, &fleet.gw_b, &fleet.b, 402).delivered, 1);
+    inject_digest(&fleet.b, B_SESSION);
+    let genuine = deliver(&fleet.b, &cfg_b, &fleet.gw_a, &fleet.a, 403);
+    assert_eq!(genuine.delivered, 1, "{genuine:?}");
+    assert_eq!(genuine.rejected, 0, "{genuine:?}");
+    let rows = gateway_rows(&fleet.a, "directive_outcome");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["from_gateway"], fleet.gw_b);
+    assert!(!fleet
+        .a
+        .root()
+        .join("mesh/directives/sent")
+        .join(format!("{}.json", directive.directive_id))
+        .exists(), "a genuine outcome consumes the sent marker");
+}
+
+#[test]
+fn an_outcome_for_a_directive_never_sent_is_refused_as_unknown() {
+    let fleet = fleet();
+    let cfg_b = cfg_for(&fleet.b);
+    let never_sent = ulid::Ulid::new().to_string();
+    directive::post_outcome(&fleet.b, &cfg_b, &fleet.gw_a, &DirectiveOutcome::acted(&never_sent))
+        .unwrap();
+    assert_eq!(deliver(&fleet.b, &cfg_b, &fleet.gw_a, &fleet.a, 501).delivered, 1);
+    assert!(gateway_rows(&fleet.a, "directive_outcome").is_empty());
+    let refused = refused_actions(&fleet.a);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(refused[0].contains("unknown_directive"), "{refused:?}");
+    assert_eq!(outcome_notes(&fleet.a).len(), 1, "the note still lands in the inbox");
 }
 
 async fn wait_for(limit: Duration, label: &str, mut predicate: impl FnMut() -> bool) {

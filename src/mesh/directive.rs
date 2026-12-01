@@ -20,6 +20,8 @@ pub(crate) const DIRECTIVE_SCHEMA_INVALID: &str = "DIRECTIVE_SCHEMA_INVALID";
 pub const DIRECTIVE_SENT_KIND: &str = "directive_sent";
 pub const DIRECTIVE_OUTCOME_KIND: &str = "directive_outcome";
 pub const PREVIEW_MAX_CHARS: usize = 120;
+pub const OUTCOME_REASON_MAX_CHARS: usize = 200;
+pub const OUTCOME_SUMMARY_MAX_CHARS: usize = 500;
 const PREVIEW_REDACTED: &str = "<redacted>";
 
 const DIRECTIVE_REF: &str = "directive";
@@ -28,6 +30,8 @@ const COMMAND_AUDIT_FILE: &str = "command-audit.jsonl";
 const DIRECTIVE_OUTCOME_REF: &str = "directive_outcome";
 const DIRECTIVE_OUTCOME_PEER: &str = "user:mesh-command";
 const DIRECTIVE_OUTCOME_NOTE_PREFIX: &str = "directive-outcome-";
+const SENT_SUFFIX: &str = ".json";
+const TAKEN_SUFFIX: &str = ".taken";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -322,12 +326,155 @@ pub fn outcome_row(from_gateway: &str, to_gateway: &str, o: &DirectiveOutcome) -
         "verdict": o.verdict,
     });
     if let Some(reason) = &o.reason {
-        row["reason"] = json!(reason);
+        row["reason"] = json!(truncate_chars(reason, OUTCOME_REASON_MAX_CHARS));
     }
     if let Some(summary) = &o.summary {
-        row["summary"] = json!(summary);
+        row["summary"] = json!(truncate_chars(summary, OUTCOME_SUMMARY_MAX_CHARS));
     }
     row
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Sender-side record that we sent a directive and to whom, consumed by the
+/// one genuine outcome from that target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentMarker {
+    pub directive_id: String,
+    pub target: String,
+    pub ts: DateTime<Utc>,
+}
+
+/// Why an outcome note was not recorded as a `directive_outcome` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeRefusal {
+    UnknownDirective,
+    WrongSender,
+    Malformed,
+}
+
+impl OutcomeRefusal {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::UnknownDirective => "unknown_directive",
+            Self::WrongSender => "wrong_sender",
+            Self::Malformed => "malformed",
+        }
+    }
+}
+
+fn sent_dir(home: &A2aHome) -> PathBuf {
+    mesh_root(home).join("directives").join("sent")
+}
+
+/// The marker path for a directive id; `None` unless the id is a ULID, so an
+/// attacker-supplied id can never name a path outside `sent/`.
+fn sent_path(home: &A2aHome, directive_id: &str) -> Option<PathBuf> {
+    ulid::Ulid::from_string(directive_id).ok()?;
+    Some(sent_dir(home).join(format!("{directive_id}{SENT_SUFFIX}")))
+}
+
+/// Write `mesh/directives/sent/<directive_id>.json` (0600).
+pub fn record_sent(home: &A2aHome, d: &Directive) -> Result<(), AppError> {
+    let path = sent_path(home, &d.directive_id)
+        .ok_or_else(|| schema_invalid("directive_id must be a ULID"))?;
+    create_dir_0700(&sent_dir(home))
+        .map_err(|error| io_err("creating sent directive dir", error))?;
+    let marker = SentMarker {
+        directive_id: d.directive_id.clone(),
+        target: d.target.clone(),
+        ts: d.ts,
+    };
+    let bytes = serde_json::to_vec(&marker)
+        .map_err(|error| data_err("serializing sent directive marker", error))?;
+    let mut file =
+        write_new_0600(&path).map_err(|error| io_err("writing sent directive marker", error))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| io_err("writing sent directive marker", error))
+}
+
+/// Read a sent marker without consuming it.
+pub fn peek_sent(home: &A2aHome, directive_id: &str) -> Result<Option<SentMarker>, AppError> {
+    let Some(path) = sent_path(home, directive_id) else {
+        return Ok(None);
+    };
+    read_marker(&path)
+}
+
+/// Consume a sent marker: rename it aside (atomic, so only one taker wins),
+/// read it, then delete it.
+pub fn take_sent(home: &A2aHome, directive_id: &str) -> Result<Option<SentMarker>, AppError> {
+    let Some(path) = sent_path(home, directive_id) else {
+        return Ok(None);
+    };
+    let taken = path.with_extension(TAKEN_SUFFIX.trim_start_matches('.'));
+    match fs::rename(&path, &taken) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_err("taking sent directive marker", error)),
+    }
+    let marker = read_marker(&taken);
+    let _ = fs::remove_file(&taken);
+    marker
+}
+
+fn read_marker(path: &std::path::Path) -> Result<Option<SentMarker>, AppError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_err("reading sent directive marker", error)),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| data_err("decoding sent directive marker", error))
+}
+
+/// Receiver-side gate for outcome notes. `None`: not an outcome note at all.
+/// `Some(Ok)`: a well-formed outcome from the recorded target of a directive
+/// we sent — the marker is consumed. `Some(Err)`: record nothing.
+pub fn accept_outcome(
+    home: &A2aHome,
+    from_gateway: &str,
+    note: &Note,
+) -> Option<Result<DirectiveOutcome, OutcomeRefusal>> {
+    let note_id = note.note_id.as_deref()?;
+    if !note_id.starts_with(DIRECTIVE_OUTCOME_NOTE_PREFIX) {
+        return None;
+    }
+    Some(check_outcome(home, from_gateway, note_id, note))
+}
+
+fn check_outcome(
+    home: &A2aHome,
+    from_gateway: &str,
+    note_id: &str,
+    note: &Note,
+) -> Result<DirectiveOutcome, OutcomeRefusal> {
+    let outcome = outcome_from_note(note).ok_or(OutcomeRefusal::Malformed)?;
+    let well_formed = ulid::Ulid::from_string(&outcome.directive_id).is_ok()
+        && note_id == format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}{}", outcome.directive_id)
+        && note.to == DIRECTIVE_OUTCOME_PEER;
+    if !well_formed {
+        return Err(OutcomeRefusal::Malformed);
+    }
+    // Peek first: a non-target sender must not be able to burn the marker and
+    // so block the genuine outcome.
+    let marker = peek_sent(home, &outcome.directive_id)
+        .ok()
+        .flatten()
+        .ok_or(OutcomeRefusal::UnknownDirective)?;
+    if marker.directive_id != outcome.directive_id || marker.target != from_gateway {
+        return Err(OutcomeRefusal::WrongSender);
+    }
+    match take_sent(home, &outcome.directive_id) {
+        Ok(Some(taken)) if taken.target == from_gateway => Ok(outcome),
+        Ok(Some(_)) => Err(OutcomeRefusal::WrongSender),
+        _ => Err(OutcomeRefusal::UnknownDirective),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,6 +886,108 @@ mod tests {
         assert_eq!(acted["verdict"], "acted");
         assert!(acted.get("reason").is_none());
         assert!(acted["summary"].is_string());
+    }
+
+    fn marker_home() -> (tempfile::TempDir, A2aHome) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = A2aHome::resolve(Some(&tmp.path().join("h"))).unwrap();
+        (tmp, home)
+    }
+
+    fn sent_fixture(target: &str) -> Directive {
+        Directive {
+            directive_id: ulid::Ulid::new().to_string(),
+            from: "gw-a".to_string(),
+            target: target.to_string(),
+            ts: Utc::now(),
+            class: DirectiveClass::Session,
+            instruction: "x".to_string(),
+            enroll_token: String::new(),
+            sig: String::new(),
+        }
+    }
+
+    fn outcome_note(directive_id: &str) -> Note {
+        Note {
+            note_id: Some(format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}{directive_id}")),
+            from: DIRECTIVE_OUTCOME_PEER.to_string(),
+            to: DIRECTIVE_OUTCOME_PEER.to_string(),
+            ts: Utc::now(),
+            kind: "note".to_string(),
+            text: String::new(),
+            refs: json!({ (DIRECTIVE_OUTCOME_REF): DirectiveOutcome::acted(directive_id) }),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn take_sent_returns_the_marker_once_and_removes_it() {
+        let (_tmp, home) = marker_home();
+        let d = sent_fixture("gw-b");
+        record_sent(&home, &d).unwrap();
+        let path = sent_dir(&home).join(format!("{}.json", d.directive_id));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(peek_sent(&home, &d.directive_id).unwrap().unwrap().target, "gw-b");
+        let taken = take_sent(&home, &d.directive_id).unwrap().unwrap();
+        assert_eq!(taken, SentMarker { directive_id: d.directive_id.clone(), target: "gw-b".into(), ts: d.ts });
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(sent_dir(&home)).unwrap().count(), 0, "no .taken leftovers");
+        assert_eq!(take_sent(&home, &d.directive_id).unwrap(), None);
+        assert_eq!(take_sent(&home, "../../etc/passwd").unwrap(), None);
+        assert_eq!(peek_sent(&home, "not-a-ulid").unwrap(), None);
+    }
+
+    #[test]
+    fn accept_outcome_gates_on_marker_sender_and_shape() {
+        let (_tmp, home) = marker_home();
+        let mut ordinary = outcome_note(&ulid::Ulid::new().to_string());
+        ordinary.note_id = Some("ordinary".into());
+        assert_eq!(accept_outcome(&home, "gw-b", &ordinary), None);
+
+        let unknown = outcome_note(&ulid::Ulid::new().to_string());
+        assert_eq!(accept_outcome(&home, "gw-b", &unknown), Some(Err(OutcomeRefusal::UnknownDirective)));
+
+        let d = sent_fixture("gw-b");
+        record_sent(&home, &d).unwrap();
+        let note = outcome_note(&d.directive_id);
+        // Wrong sender is refused and does NOT burn the marker.
+        assert_eq!(accept_outcome(&home, "gw-c", &note), Some(Err(OutcomeRefusal::WrongSender)));
+        assert!(peek_sent(&home, &d.directive_id).unwrap().is_some());
+
+        let mut mismatched = note.clone();
+        mismatched.note_id = Some(format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}{}", ulid::Ulid::new()));
+        assert_eq!(accept_outcome(&home, "gw-b", &mismatched), Some(Err(OutcomeRefusal::Malformed)));
+        let mut wrong_to = note.clone();
+        wrong_to.to = "claude:someone".into();
+        assert_eq!(accept_outcome(&home, "gw-b", &wrong_to), Some(Err(OutcomeRefusal::Malformed)));
+        let mut not_ulid = outcome_note("x");
+        not_ulid.note_id = Some(format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}x"));
+        assert_eq!(accept_outcome(&home, "gw-b", &not_ulid), Some(Err(OutcomeRefusal::Malformed)));
+        let mut no_ref = note.clone();
+        no_ref.refs = json!({});
+        assert_eq!(accept_outcome(&home, "gw-b", &no_ref), Some(Err(OutcomeRefusal::Malformed)));
+
+        let accepted = accept_outcome(&home, "gw-b", &note).unwrap().unwrap();
+        assert_eq!(accepted.directive_id, d.directive_id);
+        assert_eq!(accept_outcome(&home, "gw-b", &note), Some(Err(OutcomeRefusal::UnknownDirective)));
+        assert_eq!(OutcomeRefusal::WrongSender.code(), "wrong_sender");
+        assert_eq!(OutcomeRefusal::UnknownDirective.code(), "unknown_directive");
+        assert_eq!(OutcomeRefusal::Malformed.code(), "malformed");
+    }
+
+    #[test]
+    fn outcome_row_bounds_reason_and_summary() {
+        let outcome = DirectiveOutcome {
+            directive_id: "01JD".into(),
+            verdict: OutcomeVerdict::Failed,
+            reason: Some("r".repeat(1000)),
+            summary: Some("é".repeat(2000)),
+        };
+        let row = outcome_row("gw-b", "gw-a", &outcome);
+        assert_eq!(row["reason"].as_str().unwrap().chars().count(), OUTCOME_REASON_MAX_CHARS);
+        assert_eq!(row["summary"].as_str().unwrap().chars().count(), OUTCOME_SUMMARY_MAX_CHARS);
+        assert_eq!(OUTCOME_REASON_MAX_CHARS, 200);
+        assert_eq!(OUTCOME_SUMMARY_MAX_CHARS, 500);
     }
 
     #[test]

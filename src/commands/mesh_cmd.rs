@@ -278,6 +278,9 @@ fn run_command(
                 enroll_token,
             );
             directive::sign(&mut directive, &signing_key)?;
+            // Marker first: an outcome can only be recorded for a directive we
+            // know we sent, so a failed marker write must not leave one in flight.
+            directive::record_sent(home, &directive)?;
             directive::spool(home, cfg, &directive)?;
             crate::mesh::gateway::append_gateway_row(home, &directive::sent_row(&directive));
             if json_mode {

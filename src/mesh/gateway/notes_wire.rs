@@ -392,11 +392,20 @@ pub fn receive_note(
     }
     let peer = PeerId::parse(&envelope.to_peer)?;
     write_note_file_with_id(home, &peer, &envelope.note)?;
-    if let Some(outcome) = directive::outcome_from_note(&envelope.note) {
-        super::append_gateway_row(
+    match directive::accept_outcome(home, &envelope.from_gateway, &envelope.note) {
+        None => {}
+        Some(Ok(outcome)) => super::append_gateway_row(
             home,
             &directive::outcome_row(&envelope.from_gateway, &envelope.to_gateway, &outcome),
-        );
+        ),
+        Some(Err(refusal)) => log_note_action(
+            home,
+            &envelope.from_gateway,
+            &envelope.to_gateway,
+            &envelope.to_peer,
+            &envelope.trace_id,
+            &format!("outcome_refused:{}", refusal.code()),
+        ),
     }
     remember_delivered(home, &envelope.from_gateway, note_id)?;
     log_note_action(

@@ -260,3 +260,29 @@ fn send_with_a_secret_looking_first_line_still_spools_and_redacts_the_preview() 
     assert_eq!(directive.directive_id, id);
     assert!(directive.instruction.starts_with("OPENAI_API_KEY=sk-live-"));
 }
+
+#[test]
+fn send_writes_a_0600_sent_marker_naming_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, _) = enrolled_home(tmp.path());
+    let out = cli(tmp.path())
+        .args(["--json", "mesh", "command", "send", "--to", "gw-target-b", "--instruction", "hello"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let id = v["data"]["directive_id"].as_str().unwrap();
+    let path = home
+        .root()
+        .join("mesh/directives/sent")
+        .join(format!("{id}.json"));
+    let marker: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(marker["directive_id"], id);
+    assert_eq!(marker["target"], "gw-target-b");
+    assert!(marker["ts"].is_string());
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

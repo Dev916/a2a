@@ -401,13 +401,24 @@ degraded mode:
   (`token_expired` or `token_invalid`), the error `code`, the token's `exp`
   (when it can still be read), and a `remedy` naming the command to run.
 - `a2a doctor` warns `token_expired` on `gateway_enrollment`.
-- The gateway opens no links, so it neither sends nor receives mesh traffic.
+- A gateway that starts degraded opens no links, so it neither sends nor
+  receives mesh traffic.
+- The gateway log gets one `token_expired` row each time it enters degraded
+  mode, not one per check.
+
+This also happens to a daemon that is already running: it re-verifies its token
+every 60 seconds, and a token that has expired (or no longer verifies) switches
+it to `degraded` in place, with the same escalation. Its loops and links are
+left running in that case. Peers refuse the expired token at handshake, so
+links fail until the token is fixed.
 
 The daemon checks the token again every 60 seconds. As soon as a valid token is
 on disk, from `install-token` on a member or from the self-renewal on the root,
-it logs `token_recovered` and starts normally. No restart is needed. On the
-root this happens by itself within seconds of starting, because the
-self-renewal also runs while degraded.
+it logs `token_recovered` and returns to `running` (a daemon that started
+degraded starts its loops at that point). No restart is needed. On the root
+this happens by itself, because the self-renewal also runs whenever the token
+fails to verify: within seconds of a degraded start, and at the next 60 second
+check for a running root (which then never shows `degraded`).
 
 A token minted for a different fleet, gateway id or public key is a
 configuration error rather than an expiry. In that case the gateway still exits

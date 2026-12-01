@@ -891,6 +891,127 @@ fn a_manual_install_is_noticed_without_a_restart() {
 }
 
 #[test]
+fn a_running_member_whose_token_expires_degrades_and_recovers_without_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(10));
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| health["state"] == "running");
+    let pid = health["pid"].as_u64();
+    assert_eq!(pid, Some(child.0.id() as u64));
+
+    // The token lapses under a running daemon (backdated: already expired).
+    let expired = mint_member_token(&root_home, &home, days_ago(91));
+    write_gateway_token(&home, &expired);
+    let health = wait_health(&home, |health| health["state"] == "degraded");
+    assert_eq!(health["pid"].as_u64(), pid, "same process");
+    assert_eq!(health["escalation"]["kind"], "token_expired", "{health}");
+    assert_eq!(health["escalation"]["code"], "GATEWAY_TOKEN_EXPIRED", "{health}");
+    assert!(health["escalation"]["exp"].is_i64(), "{health}");
+    assert!(
+        health["escalation"]["remedy"]
+            .as_str()
+            .is_some_and(|remedy| remedy.contains("a2a mesh fleet renew")),
+        "{health}"
+    );
+    assert_eq!(health["token_expiry_warning"], "TOKEN_EXPIRED", "{health}");
+
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(read_health(&home)["state"], "degraded", "stays degraded");
+    let entered = log_rows(&home, "token_expired");
+    assert_eq!(entered.len(), 1, "one row per entry, not per tick: {entered:?}");
+    assert_eq!(entered[0]["code"], "GATEWAY_TOKEN_EXPIRED");
+    assert!(entered[0]["exp"].is_i64());
+
+    let fresh = mint_member_token(&root_home, &home, Utc::now());
+    write_gateway_token(&home, &fresh);
+    let health = wait_health(&home, |health| health["state"] == "running");
+    assert!(health["escalation"].is_null(), "{health}");
+    assert_eq!(health["days_remaining"], 90, "{health}");
+    assert_eq!(health["pid"].as_u64(), pid, "same process, no restart");
+    assert_eq!(log_rows(&home, "token_recovered").len(), 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(read_health(&home)["state"], "running");
+    assert_eq!(log_rows(&home, "token_expired").len(), 1);
+    assert_eq!(log_rows(&home, "token_recovered").len(), 1);
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_running_root_whose_token_expires_self_renews_on_the_recheck() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("root");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&home, &tmp.path().join("registry"));
+    let token = mint_member_token(&home, &home, days_ago(10));
+    write_gateway_token(&home, &token);
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| health["state"] == "running");
+    let pid = health["pid"].as_u64();
+    // Let the 6 h self-renew timer's immediate first tick pass (and a few
+    // rechecks), so that timer cannot be what notices the swap below.
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(log_rows(&home, "token_renewed").is_empty(), "outside the window");
+
+    // The 6 h self-renew timer is far off: only the recheck can notice this.
+    let expired = mint_member_token(&home, &home, days_ago(91));
+    write_gateway_token(&home, &expired);
+    let health = wait_health(&home, |health| {
+        health["days_remaining"] == 90 && health["renewal"]["self_renewed_at"].is_string()
+    });
+    assert_eq!(health["state"], "running", "{health}");
+    assert!(health["escalation"].is_null(), "{health}");
+    assert_eq!(health["pid"].as_u64(), pid, "same process");
+    let renewed = log_rows(&home, "token_renewed");
+    assert_eq!(renewed.len(), 1, "{renewed:?}");
+    assert_eq!(renewed[0]["self"], true);
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_running_gateway_keeps_running_on_a_non_token_enrollment_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_home = tmp.path().join("root");
+    let other_root = tmp.path().join("other-root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_gateway_home(&other_root, &tmp.path().join("other-registry"));
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(10));
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| health["state"] == "running");
+    let pid = health["pid"].as_u64();
+
+    // A token from another fleet is a configuration error, not an expiry.
+    let foreign = mint_member_token(&other_root, &home, days_ago(10));
+    write_gateway_token(&home, &foreign);
+    std::thread::sleep(Duration::from_secs(1));
+    let health = read_health(&home);
+    assert_eq!(health["state"], "running", "{health}");
+    assert!(health["escalation"].is_null(), "{health}");
+    assert_eq!(health["pid"].as_u64(), pid);
+    assert!(log_rows(&home, "token_expired").is_empty());
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
 fn a_degraded_gateway_stops_cleanly_on_sigterm() {
     let tmp = tempfile::tempdir().unwrap();
     let root_home = tmp.path().join("root");

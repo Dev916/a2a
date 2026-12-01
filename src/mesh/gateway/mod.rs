@@ -444,7 +444,14 @@ pub fn run(
         return run_daemon_parent(home, quiet);
     }
 
-    keys::ensure_and_verify_gateway_enrollment(home, &SystemClock)?;
+    // An expired or invalid token is cured by a token landing on disk, so the
+    // daemon starts degraded instead of exiting (launchd would crash-loop it).
+    // A fleet or gateway mismatch is configuration no token can fix: exit.
+    let degraded = match keys::ensure_and_verify_gateway_enrollment(home, &SystemClock) {
+        Ok(_) => None,
+        Err(err) if token_degrades(&err) => Some(err),
+        Err(err) => return Err(err),
+    };
     let root = gateway_root(home);
     let Some(lock) = acquire_lock(&root)? else {
         if !quiet {
@@ -466,7 +473,7 @@ pub fn run(
                 format!("starting gateway runtime: {e}"),
             )
         })?;
-    let outcome = runtime.block_on(supervise(home, root.clone(), cfg.clone(), quiet));
+    let outcome = runtime.block_on(supervise(home, root.clone(), cfg.clone(), quiet, degraded));
     runtime.shutdown_timeout(Duration::from_secs(2));
 
     let _ = std::fs::remove_file(root.join(GATEWAY_PID));
@@ -548,11 +555,12 @@ fn run_daemon_parent(home: &A2aHome, quiet: bool) -> Result<Outcome, AppError> {
             })));
         }
         if let Some(health) = GatewayHealth::read(home) {
-            if health.pid == pid && health.state == "running" {
+            if health.pid == pid && (health.state == "running" || health.state == "degraded") {
                 return Ok(Outcome::from(json!({
                     "started": true,
                     "pid": pid,
                     "log": log_path,
+                    "degraded": health.state == "degraded",
                 })));
             }
         }
@@ -1134,18 +1142,11 @@ async fn supervise(
     root: PathBuf,
     cfg: Config,
     quiet: bool,
+    degraded: Option<AppError>,
 ) -> Result<DaemonOutcome, AppError> {
     let supervisor_token = CancellationToken::new();
     let tracker = TaskTracker::new();
     let log = GatewayLog::start(root.clone());
-    let registry_runtime = Arc::new(bootstrap_registry_runtime(home, &cfg)?);
-    let link_state = LinkStateHandle::new(
-        home,
-        Duration::from_secs(cfg.mesh.gateway.outbound_retry_max_secs),
-    )?;
-    let (link_observer, mut link_events_rx) = link::LinkObserver::channel(LOG_CAPACITY);
-    let runtime_cfg =
-        GatewayRuntimeConfig::from_config(home, &cfg, registry_runtime, link_state, link_observer);
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| {
             AppError::new(
@@ -1154,10 +1155,38 @@ async fn supervise(
                 format!("installing SIGTERM handler: {e}"),
             )
         })?;
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
+    let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     let mut health = GatewayHealth::initial(&cfg);
     health.load_token_lifecycle(home, Utc::now());
+    // The degraded pre-phase runs BEFORE bootstrap_registry_runtime (which
+    // re-verifies enrollment). On recovery it falls through into the one
+    // normal start path below; a signal while degraded ends the daemon here.
+    if let Some(err) = degraded {
+        let stopped = degraded_phase(
+            home,
+            &root,
+            &cfg,
+            &log,
+            &mut health,
+            err,
+            &mut sigterm,
+            &mut ctrl_c,
+            quiet,
+        )
+        .await?;
+        if let Some(outcome) = stopped {
+            drop(log);
+            return Ok(outcome);
+        }
+    }
+    let registry_runtime = Arc::new(bootstrap_registry_runtime(home, &cfg)?);
+    let link_state = LinkStateHandle::new(
+        home,
+        Duration::from_secs(cfg.mesh.gateway.outbound_retry_max_secs),
+    )?;
+    let (link_observer, mut link_events_rx) = link::LinkObserver::channel(LOG_CAPACITY);
+    let runtime_cfg =
+        GatewayRuntimeConfig::from_config(home, &cfg, registry_runtime, link_state, link_observer);
     health.state = "running".to_string();
     write_health(&root, &mut health).await?;
     log.line(json!({"ts": Utc::now(), "kind": "started", "pid": health.pid}))
@@ -1189,6 +1218,12 @@ async fn supervise(
     let mut registry_error = None;
     let mut root_mismatch = link::RootMismatchWatch::default();
     let mut last_health_flush = Instant::now();
+    // Lifecycle re-read (a CLI `install-token` is noticed without a restart)
+    // and the root's self-renew timer (first tick immediate).
+    let mut token_recheck = tokio::time::interval(token_recheck_interval());
+    token_recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut self_renew_timer = tokio::time::interval(self_renew_interval());
+    self_renew_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let outcome = loop {
         tokio::select! {
@@ -1197,6 +1232,17 @@ async fn supervise(
             }
             _ = sigterm.recv() => {
                 break shutdown(root.clone(), &log, &mut health, supervisor_token.clone(), &tracker, runtime_cfg.shutdown_grace_secs, quiet).await?;
+            }
+            _ = token_recheck.tick() => {
+                health.load_token_lifecycle(home, Utc::now());
+                write_health(&root, &mut health).await?;
+                last_health_flush = Instant::now();
+            }
+            _ = self_renew_timer.tick() => {
+                if self_renew_step(home, &cfg, &log, &mut health).await {
+                    write_health(&root, &mut health).await?;
+                    last_health_flush = Instant::now();
+                }
             }
             Some(event) = events_rx.recv() => {
                 match event {
@@ -1373,6 +1419,193 @@ async fn supervise(
     };
     drop(log);
     Ok(outcome)
+}
+
+const DEFAULT_TOKEN_RECHECK: Duration = Duration::from_secs(60);
+const DEFAULT_SELF_RENEW: Duration = Duration::from_secs(6 * 60 * 60);
+const ROOT_TOKEN_REMEDY: &str = "run `a2a mesh gateway renew`";
+const MEMBER_TOKEN_REMEDY: &str = "ask the fleet root to run `a2a mesh fleet renew <gateway-id> --out <file>`, then run `a2a mesh gateway install-token --file <file>` here";
+
+/// Startup token errors a token landing on disk can cure: start degraded.
+fn token_degrades(err: &AppError) -> bool {
+    matches!(err.code, "GATEWAY_TOKEN_EXPIRED" | "GATEWAY_TOKEN_INVALID")
+}
+
+fn interval_from_env(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
+/// Degraded retry AND running-state lifecycle re-read.
+fn token_recheck_interval() -> Duration {
+    interval_from_env("A2A_TEST_MESH_GATEWAY_TOKEN_RECHECK_MS", DEFAULT_TOKEN_RECHECK)
+}
+
+fn self_renew_interval() -> Duration {
+    interval_from_env("A2A_TEST_MESH_GATEWAY_SELF_RENEW_MS", DEFAULT_SELF_RENEW)
+}
+
+/// `health.escalation` for a degraded token. `exp` is the local token's expiry
+/// when it still verifies against a held root (ignoring the clock), else null.
+fn token_escalation(home: &A2aHome, err: &AppError, is_root: bool) -> Value {
+    let kind = if err.code == "GATEWAY_TOKEN_EXPIRED" {
+        "token_expired"
+    } else {
+        "token_invalid"
+    };
+    let exp = keys::gateway_token(home)
+        .ok()
+        .and_then(|token| keys::RootSet::load(home).ok().map(|roots| (token, roots)))
+        .and_then(|(token, roots)| keys::verify_token_no_clock(&token, &roots).ok())
+        .map(|(claims, _issuer)| claims.exp);
+    json!({
+        "kind": kind,
+        "code": err.code,
+        "exp": exp,
+        "remedy": if is_root { ROOT_TOKEN_REMEDY } else { MEMBER_TOKEN_REMEDY },
+    })
+}
+
+/// One root self-renewal attempt (`renewal::self_renew`, not forced). On a
+/// renewal: log `token_renewed self:true`, reload the lifecycle and stamp
+/// `renewal.self_renewed_at`. A failure is logged and never ends the daemon.
+/// Returns whether a token was installed.
+async fn self_renew_step(
+    home: &A2aHome,
+    cfg: &Config,
+    log: &GatewayLog,
+    health: &mut GatewayHealth,
+) -> bool {
+    let (renew_home, renew_cfg) = (home.clone(), cfg.clone());
+    let result = tokio::task::spawn_blocking(move || {
+        renewal::self_renew(&renew_home, &renew_cfg, &SystemClock, false)
+    })
+    .await;
+    let detail = match result {
+        Ok(Ok(Some(claims))) => {
+            let now = Utc::now();
+            log.line(json!({"ts": now, "kind": "token_renewed", "self": true, "exp": claims.exp}))
+                .await;
+            health.load_token_lifecycle(home, now);
+            let stamp = json!(now.to_rfc3339_opts(SecondsFormat::Secs, true));
+            match health.renewal.as_mut().and_then(Value::as_object_mut) {
+                Some(block) => {
+                    block.insert("self_renewed_at".to_string(), stamp);
+                }
+                None => health.renewal = Some(json!({"self_renewed_at": stamp})),
+            }
+            return true;
+        }
+        Ok(Ok(None)) => return false,
+        Ok(Err(err)) => format!("{}: {}", err.code, err.message),
+        Err(err) => err.to_string(),
+    };
+    log.line(json!({"ts": Utc::now(), "kind": "token_renew_failed", "detail": detail}))
+        .await;
+    false
+}
+
+/// The degraded pre-phase: health `degraded` + escalation, one `token_expired`
+/// row, then every recheck interval a root self-renew attempt and a token
+/// re-verify. No link, listener or registry call happens here. `Ok(None)` =
+/// the token verifies now (row `token_recovered`); the caller continues into
+/// the normal start path. `Ok(Some(_))` = stopped by a signal while degraded.
+#[allow(clippy::too_many_arguments)]
+async fn degraded_phase(
+    home: &A2aHome,
+    root: &Path,
+    cfg: &Config,
+    log: &GatewayLog,
+    health: &mut GatewayHealth,
+    first: AppError,
+    sigterm: &mut tokio::signal::unix::Signal,
+    ctrl_c: &mut std::pin::Pin<Box<impl std::future::Future<Output = std::io::Result<()>>>>,
+    quiet: bool,
+) -> Result<Option<DaemonOutcome>, AppError> {
+    let is_root = renewal::is_root_home(home);
+    let escalation = token_escalation(home, &first, is_root);
+    let entered = json!({
+        "ts": Utc::now(),
+        "kind": "token_expired",
+        "code": first.code,
+        "exp": escalation["exp"],
+    });
+    health.state = "degraded".to_string();
+    health.escalation = Some(escalation);
+    write_health(root, health).await?;
+    log.line(entered).await;
+    if !quiet {
+        eprintln!(
+            "a2a mesh gateway: degraded ({}): {}",
+            first.code, first.message
+        );
+    }
+    let mut flush = tokio::time::interval(HEALTH_FLUSH_INTERVAL);
+    let mut retry = tokio::time::interval(token_recheck_interval());
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ctrl_c.as_mut() => {
+                return degraded_shutdown(root, cfg, log, health, quiet).await.map(Some);
+            }
+            _ = sigterm.recv() => {
+                return degraded_shutdown(root, cfg, log, health, quiet).await.map(Some);
+            }
+            _ = flush.tick() => {
+                write_health(root, health).await?;
+            }
+            _ = retry.tick() => {
+                if is_root {
+                    self_renew_step(home, cfg, log, health).await;
+                }
+                let verify_home = home.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    keys::ensure_and_verify_gateway_enrollment(&verify_home, &SystemClock)
+                })
+                .await
+                .map_err(join_to_app_err)?;
+                match verified {
+                    Ok(_) => {
+                        health.escalation = None;
+                        health.state = "starting".to_string();
+                        health.load_token_lifecycle(home, Utc::now());
+                        write_health(root, health).await?;
+                        log.line(json!({"ts": Utc::now(), "kind": "token_recovered"})).await;
+                        return Ok(None);
+                    }
+                    Err(err) if token_degrades(&err) => {
+                        health.escalation = Some(token_escalation(home, &err, is_root));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
+/// A signal while degraded: no loops were spawned, so the drain is empty.
+async fn degraded_shutdown(
+    root: &Path,
+    cfg: &Config,
+    log: &GatewayLog,
+    health: &mut GatewayHealth,
+    quiet: bool,
+) -> Result<DaemonOutcome, AppError> {
+    let tracker = TaskTracker::new();
+    shutdown(
+        root.to_path_buf(),
+        log,
+        health,
+        CancellationToken::new(),
+        &tracker,
+        cfg.mesh.gateway.shutdown_grace_secs,
+        quiet,
+    )
+    .await
 }
 
 struct GatewayRegistryRuntime {

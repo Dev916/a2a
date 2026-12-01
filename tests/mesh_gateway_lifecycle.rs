@@ -1,7 +1,7 @@
 mod common;
 
-use a2a::mesh::keys::{self, TestClock, TokenClaims, SKEW_TOLERANCE_SECS};
-use chrono::{TimeZone, Utc};
+use a2a::mesh::keys::{self, TestClock, TokenClaims};
+use chrono::Utc;
 use a2a::mesh::registry::Registry;
 use predicates::prelude::*;
 use serde_json::Value;
@@ -661,22 +661,30 @@ fn gateway_startup_refuses_token_from_another_fleet_before_health() {
 }
 
 #[test]
-fn gateway_startup_refuses_garbage_token_as_invalid() {
+fn gateway_startup_with_a_garbage_token_starts_degraded_as_invalid() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    prepare_gateway_home(&home, &tmp.path().join("registry"));
-    let resolved = a2a::home::A2aHome::resolve(Some(&home)).unwrap();
-    keys::gateway_identity(&resolved, false).unwrap();
-    std::fs::write(home.join("mesh/gateway/gw.token"), "not a token\n").unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, Utc::now());
+    write_gateway_token(&home, "not a token");
 
-    common::a2a(&home, &work)
-        .args(["mesh", "gateway", "run"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("GATEWAY_TOKEN_INVALID"));
-    assert!(!home.join("mesh/gateway-health.json").exists());
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| health["state"] == "degraded");
+    assert_eq!(health["escalation"]["kind"], "token_invalid", "{health}");
+    assert_eq!(health["escalation"]["code"], "GATEWAY_TOKEN_INVALID", "{health}");
+    assert!(health["escalation"]["exp"].is_null(), "{health}");
+    assert!(
+        health["escalation"]["remedy"]
+            .as_str()
+            .is_some_and(|remedy| remedy.contains("a2a mesh gateway install-token")),
+        "{health}"
+    );
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
 }
 
 #[test]
@@ -741,34 +749,324 @@ fn gateway_startup_refuses_token_for_another_gateway_pubkey() {
 }
 
 #[test]
-fn gateway_startup_refuses_expired_token() {
+fn a_member_with_an_expired_token_starts_degraded_and_recovers_when_a_token_lands() {
     let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path().join("home");
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(91));
+    std::fs::write(
+        home.join("config.toml"),
+        "[mesh.gateway]\nexpose = \"manual\"\nendpoint_url = \"wss://member.example.test:7787\"\nregistry_heartbeat_secs = 1\n",
+    )
+    .unwrap();
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| health["state"] == "degraded");
+    assert_eq!(health["escalation"]["kind"], "token_expired", "{health}");
+    assert_eq!(health["escalation"]["code"], "GATEWAY_TOKEN_EXPIRED", "{health}");
+    assert!(health["escalation"]["exp"].is_i64(), "{health}");
+    assert!(
+        health["escalation"]["remedy"]
+            .as_str()
+            .is_some_and(|remedy| remedy.contains("a2a mesh fleet renew")),
+        "{health}"
+    );
+
+    let status = common::a2a(&home, &work)
+        .args(["--json", "mesh", "gateway", "status"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status["data"]["health"]["state"], "degraded", "{status}");
+    assert_eq!(
+        status["data"]["health"]["escalation"]["kind"], "token_expired",
+        "{status}"
+    );
+
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(log_rows(&home, "token_expired").len(), 1, "one row, not one per retry");
+    assert!(registry_rows(&home, &registry_dir).is_empty(), "no loops ran while degraded");
+
+    let fresh = mint_member_token(&root_home, &home, Utc::now());
+    write_gateway_token(&home, &fresh);
+    let health = wait_health(&home, |health| health["state"] == "running");
+    assert!(health["escalation"].is_null(), "{health}");
+    assert_eq!(health["pid"].as_u64(), Some(child.0.id() as u64));
+    assert_eq!(log_rows(&home, "token_recovered").len(), 1);
+    let rows = wait_for_registry_rows(&home, &registry_dir, 1);
+    assert_eq!(rows.len(), 1);
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_root_with_an_expired_token_heals_itself_at_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("root");
     let work = tmp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     prepare_gateway_home(&home, &tmp.path().join("registry"));
-    let resolved = a2a::home::A2aHome::resolve(Some(&home)).unwrap();
-    let identity = keys::gateway_identity(&resolved, false).unwrap();
-    let issued_at = Utc.timestamp_opt(1_700_000_000, 0).unwrap().timestamp();
-    let claims = TokenClaims {
-        fleet_id: String::new(),
-        gateway_id: identity.gateway_id,
-        pubkey_b64: keys::gateway_public_key_b64(&resolved).unwrap(),
-        key_epoch: 0,
-        issued_at,
-        exp: Utc::now().timestamp() - SKEW_TOLERANCE_SECS - 1,
-    };
-    let token = keys::sign_token(&claims, &resolved).unwrap();
-    std::fs::write(home.join("mesh/gateway/gw.token"), format!("{token}\n")).unwrap();
+    let token = mint_member_token(&home, &home, days_ago(91));
+    write_gateway_token(&home, &token);
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| {
+        health["state"] == "running" && health["days_remaining"] == 90
+    });
+    assert!(health["escalation"].is_null(), "{health}");
+    let renewed = log_rows(&home, "token_renewed");
+    assert_eq!(renewed.len(), 1, "{renewed:?}");
+    assert_eq!(renewed[0]["self"], true);
+    assert!(renewed[0]["exp"].is_i64());
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_running_root_self_renews_inside_the_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("root");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&home, &tmp.path().join("registry"));
+    let token = mint_member_token(&home, &home, days_ago(61));
+    write_gateway_token(&home, &token);
+
+    let mut child = GatewayChild(spawn_gateway(
+        &home,
+        &work,
+        &[FAST_RECHECK, ("A2A_TEST_MESH_GATEWAY_SELF_RENEW_MS", "300")],
+    ));
+    let health = wait_health(&home, |health| {
+        health["days_remaining"] == 90 && health["renewal"]["self_renewed_at"].is_string()
+    });
+    assert_eq!(health["state"], "running");
+    assert!(log_rows(&home, "token_expired").is_empty(), "never degraded");
+    std::thread::sleep(Duration::from_secs(1));
+    let renewed = log_rows(&home, "token_renewed");
+    assert_eq!(renewed.len(), 1, "renewed once, not on every tick: {renewed:?}");
+    assert_eq!(renewed[0]["self"], true);
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_manual_install_is_noticed_without_a_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(61));
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    let health = wait_health(&home, |health| {
+        health["state"] == "running" && health["token_expiry_warning"] == "T-30"
+    });
+    let pid = health["pid"].as_u64();
+    assert_eq!(pid, Some(child.0.id() as u64));
+
+    let fresh = mint_member_token(&root_home, &home, Utc::now());
+    write_gateway_token(&home, &fresh);
+    let health = wait_health(&home, |health| health["days_remaining"] == 90);
+    assert!(health["token_expiry_warning"].is_null(), "{health}");
+    assert_eq!(health["pid"].as_u64(), pid, "same process, no restart");
+    assert_eq!(health["state"], "running");
+
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+}
+
+#[test]
+fn a_degraded_gateway_stops_cleanly_on_sigterm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(91));
+
+    let mut child = GatewayChild(spawn_gateway(&home, &work, &[FAST_RECHECK]));
+    wait_health(&home, |health| health["state"] == "degraded");
+    assert!(home.join("mesh/gateway.pid").exists());
+    sigterm(&child.0);
+    assert_exits(&mut child.0, Duration::from_secs(15));
+    assert!(!home.join("mesh/gateway.pid").exists(), "pidfile removed");
+    assert!(!home.join("mesh/gateway.lock").exists(), "lock removed");
+    assert_eq!(read_health(&home)["state"], "stopped");
+}
+
+#[test]
+fn daemon_parent_reports_a_degraded_child_as_started() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_home = tmp.path().join("root");
+    let home = tmp.path().join("member");
+    let registry_dir = tmp.path().join("registry");
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    prepare_gateway_home(&root_home, &registry_dir);
+    prepare_member_home(&home, &registry_dir, &root_home, days_ago(91));
+
+    let out = daemon_gateway_cmd(&home, &work)
+        .env(FAST_RECHECK.0, FAST_RECHECK.1)
+        .args(["--json", "mesh", "gateway", "run", "--daemon"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let started: Value = serde_json::from_slice(&out).unwrap();
+    let _daemon = DaemonGuard(started["data"]["pid"].as_u64().unwrap_or(0) as i32);
+    assert_eq!(started["data"]["started"], true, "{started}");
+    assert_eq!(started["data"]["degraded"], true, "{started}");
+    assert_eq!(read_health(&home)["state"], "degraded");
 
     common::a2a(&home, &work)
-        .args(["mesh", "gateway", "run"])
+        .args(["mesh", "gateway", "stop"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("GATEWAY_TOKEN_EXPIRED"))
-        .stderr(predicate::str::contains("a2a mesh fleet enroll"))
-        .stderr(predicate::str::contains("a2a mesh gateway install-token"));
-    assert!(!home.join("mesh/gateway-health.json").exists());
+        .success();
+}
+
+/// Degraded retry and running lifecycle re-read every 200 ms under test.
+const FAST_RECHECK: (&str, &str) = ("A2A_TEST_MESH_GATEWAY_TOKEN_RECHECK_MS", "200");
+
+/// Kills and reaps a foreground gateway on every path (a failed assertion
+/// included), so no stray `a2a mesh gateway run` outlives the test.
+struct GatewayChild(Child);
+
+impl Drop for GatewayChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// SIGKILLs a daemonized gateway if the test ends before `mesh gateway stop`.
+struct DaemonGuard(i32);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(self.0),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+fn sigterm(child: &Child) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+}
+
+fn days_ago(days: i64) -> chrono::DateTime<Utc> {
+    Utc::now() - chrono::Duration::days(days)
+}
+
+/// A member of `root_home`'s fleet: its root.pub and registry.env, its own
+/// gateway key, and a token the root minted at `issued`.
+fn prepare_member_home(
+    home: &std::path::Path,
+    registry_dir: &std::path::Path,
+    root_home: &std::path::Path,
+    issued: chrono::DateTime<Utc>,
+) {
+    std::fs::create_dir_all(home.join("mesh/fleet")).unwrap();
+    std::fs::copy(
+        root_home.join("mesh/fleet/root.pub"),
+        home.join("mesh/fleet/root.pub"),
+    )
+    .unwrap();
+    write_registry_env_for_test(home, registry_dir);
+    let token = mint_member_token(root_home, home, issued);
+    write_gateway_token(home, &token);
+}
+
+/// A token for `home`'s gateway key, minted by `root_home` with a clock at `issued`.
+fn mint_member_token(
+    root_home: &std::path::Path,
+    home: &std::path::Path,
+    issued: chrono::DateTime<Utc>,
+) -> String {
+    let root = a2a::home::A2aHome::resolve(Some(root_home)).unwrap();
+    let member = a2a::home::A2aHome::resolve(Some(home)).unwrap();
+    let identity = keys::gateway_identity(&member, false).unwrap();
+    keys::enroll_gateway_token(
+        &root,
+        &identity.gateway_id,
+        &keys::gateway_public_key_b64(&member).unwrap(),
+        &TestClock::new(issued),
+    )
+    .unwrap()
+}
+
+fn write_gateway_token(home: &std::path::Path, token: &str) {
+    let path = home.join("mesh/gateway/gw.token");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("{token}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn registry_rows(
+    home: &std::path::Path,
+    registry_dir: &std::path::Path,
+) -> Vec<a2a::mesh::registry::GatewayRow> {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let resolved = a2a::home::A2aHome::resolve(Some(home)).unwrap();
+        let fleet_id = a2a::mesh::keys::fleet_id(&resolved).unwrap();
+        let registry = a2a::mesh::registry::FileRegistry::new(registry_dir);
+        registry.discover_unverified(&fleet_id).await.unwrap()
+    })
+}
+
+/// The daemon's `mesh/gateway.jsonl` rows of one kind.
+fn log_rows(home: &std::path::Path, kind: &str) -> Vec<Value> {
+    std::fs::read_to_string(home.join("mesh").join("gateway.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|row| row["kind"] == kind)
+        .collect()
+}
+
+/// `wait_for_health_with` with a patient deadline for daemons on a loaded box.
+fn wait_health(home: &std::path::Path, pred: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(home.join("mesh").join("gateway-health.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                if pred(&v) {
+                    return v;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gateway health never matched: {}",
+            std::fs::read_to_string(home.join("mesh").join("gateway-health.json"))
+                .unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn spawn_gateway(home: &std::path::Path, work: &std::path::Path, envs: &[(&str, &str)]) -> Child {

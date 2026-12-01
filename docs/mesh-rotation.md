@@ -78,6 +78,20 @@ Recovery cannot use the mesh that the mismatched root has already partitioned.
 If the token is valid but its issuer root is absent, install the fleet root that
 signed this token; do not treat re-enrollment as the first remedy.
 
+## Token renewal and rotation
+
+A token renewal (automatic, or from `a2a mesh gateway renew` /
+`a2a mesh fleet renew`) keeps the gateway's key epoch and public key; only the
+expiry moves. It never rebinds a key, so it does not replace
+`a2a mesh fleet enroll --rebind`. A gateway installs a renewal automatically
+only when it is signed by the current or the staged next fleet root, never by
+the previous (retired) root, and only when it expires later than the installed
+token. The manual `a2a mesh gateway install-token --file <token-file>` can
+still install a token signed by the previous root, or one that is not newer,
+for recovery. It then prints a warning naming the check it skipped:
+`a2a: warning: bypassed guard: issuer_retired (manual install)` or
+`a2a: warning: bypassed guard: not_newer (manual install)`. See [Token renewal](mesh-join.md#token-renewal).
+
 ## Registry credential rotation
 
 The registry credential is shared access, not a member enrollment token.

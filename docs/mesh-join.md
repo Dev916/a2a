@@ -130,7 +130,8 @@ Use this order for every existing fleet; do not update members first.
 2. Run `a2a update` fleet-wide and restart every gateway. Keep every member at
    or above the literal 0.3.0 floor.
 3. Confirm restarted daemons publish signed rows with `a2a mesh fleet ls`.
-   Renew any enrollment token within 14 days of expiry before continuing.
+   Renew any enrollment token within 14 days of expiry before continuing
+   (`a2a mesh fleet renew <gateway-id>`; see [Token renewal](#token-renewal)).
 4. Add the third member by following [Steps](#steps), then prove feed and pool
    reachability among all three members.
 5. Enable the six metered buckets only after every member understands deferred
@@ -211,7 +212,7 @@ reader's own `[mesh.gateway] require_signed_rows` value. Rows remain visible in
 | `ROW_REVOCATION_MISPLACED` | A valid root-signed revocation is carried by a different gateway's row. | either | refused | refused | Capture the carrying row and revocation for evidence; do not move or copy the record. |
 | `STALE_ROW` | An otherwise valid signed row is older than twice its declared-and-clamped re-sign cadence. | set | usable + warning | usable + warning | Check the peer gateway, then run `a2a mesh gateway resign` on that machine. |
 | `ROW_ENDPOINT_CONFLICT` | This later row claims an endpoint already held by the incumbent row. | either | visible, but refused for dial/preflight | visible, but refused for dial/preflight | Keep the incumbent endpoint and investigate the later row before dialing it. |
-| `TOKEN_EXPIRED` | The row signature and token bindings verify, but the enrollment token is past `exp`. | either | usable + warning | usable + warning | Renew the token on the fleet root, install it on the gateway, and restart. |
+| `TOKEN_EXPIRED` | The row signature and token bindings verify, but the enrollment token is past `exp`. | either | usable + warning | usable + warning | The fleet root renews active, validly signed members automatically; for one that was offline past expiry, follow the manual path under [Token renewal](#token-renewal). No restart is needed. |
 | `TOKEN_NOT_YET_VALID` | The row signature and token bindings verify, but the token is before `nbf`. | either | usable + warning | usable + warning | Check local and fleet-root clocks before installing or renewing the token. |
 | `row_key_rebound` | A root-attested, strictly higher token epoch intentionally replaces the pinned gateway pubkey. | set | usable + warning | usable + warning | Confirm out of band that the higher epoch matches an owner-approved `fleet enroll --rebind`. |
 
@@ -265,8 +266,176 @@ Only registry credential rotation removes that access: use
 `a2a mesh fleet set-registry --url <source>` and follow the ordered
 credential-rotation runbook in [docs/mesh-rotation.md](mesh-rotation.md).
 
-Enrollment tokens live 90 days. Renew one by repeating the owner `enroll` and
-joiner `install-token` steps; the joiner's identity is reused.
+Enrollment tokens live 90 days. They renew themselves; see
+[Token renewal](#token-renewal) for how, and for the manual path when they
+cannot.
+
+## Token renewal
+
+Every gateway enrollment token is valid for 90 days from the moment it was
+minted. You do not normally renew it by hand: the fleet root's gateway daemon
+does it for every machine in the fleet, its own included.
+
+### What happens automatically
+
+A token is due for renewal when it has `token_renew_days` days or fewer left
+(30 by default).
+
+- **The root renews its own token.** The root's daemon checks its own token
+  when it starts and every 6 hours after that. When the token is due, it mints
+  a new one and installs it. This needs no registry access. The gateway log
+  (`mesh/gateway.jsonl`) gets a `token_renewed` row with `"self": true`, and
+  `a2a mesh gateway status --json` shows the time under
+  `health.renewal.self_renewed_at`.
+- **The root renews members.** On each anti-entropy pass the root looks at
+  every member row in the registry. It renews a member only when the row is
+  validly signed (`valid-signed` in `a2a mesh fleet ls`), the member is
+  heartbeating (`state=active`), it is not revoked, and its token is due. The
+  root mints a new token for that member with the same key epoch and public
+  key and a fresh 90 days, and sends it to the member as a mesh note. It mints
+  at most once per member every 7 days. If a newer renewal replaces one the
+  member has not picked up yet, the old one is withdrawn so it never piles up.
+  The root keeps a record of each renewal in `mesh/renewals/<gateway-id>.json`.
+- **The member installs it.** When the renewal note arrives, the member checks
+  it the same way `install-token` does (signed by the fleet root, for this
+  gateway id and this public key). Two extra rules apply to automatic installs:
+  it must be signed by the current or the staged next fleet root, never by a
+  retired one, and it must expire later than the token already installed. If
+  it passes, the member installs it, re-signs its registry row and logs a
+  `token_renewed` row with `"self": false` in `mesh/gateway/gateway.jsonl`.
+  If it fails, nothing is written and the note is refused with
+  `ingress_refused`, so the root stops re-sending it. Nobody has to act and
+  nothing restarts.
+
+A member that has been offline will pick up a renewal once it is back on the
+mesh, as long as its token has not expired yet. That is why renewals start 30
+days before expiry.
+
+### What you see
+
+On a member:
+
+```sh
+a2a mesh gateway status   # token_expires_at and days_remaining for this gateway
+a2a doctor                # gateway_enrollment check
+```
+
+`a2a doctor` reports `gateway_enrollment` as `ok` while the token has more than
+`token_renew_days` days left. Inside the window it warns with
+`token_expiring` and the number of days left. After expiry it warns with
+`token_expired`, and adds "the gateway is running degraded" when the daemon is
+up. On a member the remedy says the root renews this automatically and, if it
+has not landed in a day, to ask the root to run
+`a2a mesh fleet renew <gateway-id>`. On the root the remedy is
+`a2a mesh gateway renew`.
+
+On the root:
+
+```sh
+a2a mesh fleet ls
+```
+
+Each row has a `renewal=` field: `sent <date>` when the root sent a renewal
+that the member has not installed yet, `installed <date>` once the member's row
+carries the new token, and `—` when the root never sent one. `a2a doctor` on
+the root has a `renewal_loop` check that warns when a renewal was sent more
+than 48 hours ago and the member's row still carries the old token. The
+`renewal` block in `a2a mesh gateway status --json` lists what the last pass
+checked, found due, sent and skipped (with a count per reason).
+
+### Renewing now
+
+On the root, to renew the root's own token immediately, whatever the window:
+
+```sh
+a2a mesh gateway renew
+```
+
+On the root, to renew a member immediately and send it over the mesh:
+
+```sh
+a2a mesh fleet renew <gateway-id>
+```
+
+Running `a2a mesh gateway renew` on a member fails with `GATEWAY_NOT_ROOT`:
+only the home holding `mesh/fleet/root.key` can mint tokens.
+
+### Manual path: a member that was offline past expiry
+
+A member whose token has already expired cannot receive a renewal over the
+mesh, because an expired gateway opens no links. Renew it by hand:
+
+1. On the root, mint the renewal and write it to a file:
+
+   ```sh
+   a2a mesh fleet renew <gateway-id> --out token.txt
+   ```
+
+   If this fails with `RENEWAL_NOT_ELIGIBLE` (the row is unknown, not validly
+   signed, has no recent heartbeat, or is revoked), enroll the member again
+   instead. Get its public key by running `a2a mesh gateway identity` on the
+   member, then on the root:
+
+   ```sh
+   a2a mesh fleet enroll --gateway-id <gateway-id> --pubkey <pubkey-b64> --out token.txt
+   ```
+
+2. Copy `token.txt` to the member over a trusted channel.
+3. On the member:
+
+   ```sh
+   a2a mesh gateway install-token --file token.txt
+   ```
+
+The running daemon notices the new token within a minute. You do not need to
+restart it.
+
+### Degraded mode
+
+A gateway whose token has expired, or whose token no longer verifies against
+any fleet root it holds, does not exit. It starts (or keeps running) in
+degraded mode:
+
+- `a2a mesh gateway status` exits 0 and reports `state degraded`.
+- `a2a mesh gateway status --json` carries `health.escalation` with `kind`
+  (`token_expired` or `token_invalid`), the error `code`, the token's `exp`
+  (when it can still be read), and a `remedy` naming the command to run.
+- `a2a doctor` warns `token_expired` on `gateway_enrollment`.
+- The gateway opens no links, so it neither sends nor receives mesh traffic.
+
+The daemon checks the token again every 60 seconds. As soon as a valid token is
+on disk, from `install-token` on a member or from the self-renewal on the root,
+it logs `token_recovered` and starts normally. No restart is needed. On the
+root this happens by itself within seconds of starting, because the
+self-renewal also runs while degraded.
+
+A token minted for a different fleet, gateway id or public key is a
+configuration error rather than an expiry. In that case the gateway still exits
+with an error at startup.
+
+### Members on an older a2a
+
+Automatic renewal needs the new binary on both ends. A member running a build
+from before token renewal (its `a2a mesh gateway --help` lists no `renew`
+command) does not install renewal notes, and the root skips members whose rows
+are not validly signed. Update such a member with `a2a update`, or renew it
+with the manual path above. On the root, `a2a mesh fleet ls` shows such a
+member as `renewal=sent <date>` without ever reaching `installed`.
+
+### Changing the window or turning it off
+
+The window is set in `config.toml`:
+
+```toml
+[mesh.gateway]
+token_renew_days = 30
+```
+
+or with the environment variable `A2A_MESH_GATEWAY_TOKEN_RENEW_DAYS`. Set it to
+`0` to turn automatic renewal off: the root then renews neither itself nor any
+member, and the doctor's `token_expiring` warning is not raised.
+`a2a mesh gateway renew` and `a2a mesh fleet renew` still work. The daemon
+reads this value when it starts, so restart the gateway after changing it.
 
 ## Reader errors
 
@@ -291,3 +460,7 @@ joiner `install-token` steps; the joiner's identity is reused.
 | `ROTATION_SOAK_UNMET` | Post-promotion handshakes or the configured soak interval are incomplete. | Wait for the missing gateways and interval; `--retire --force` skips only this soak check. |
 | `ROTATION_STATUS_UNAVAILABLE` | The owner enrollment ledger or fleet registry credential is absent. | Restore `enrollments.json` and `registry.env` in the fleet owner home before inspecting rotation state. |
 | `REGISTRY_SET_REFUSED` | The proposed registry credential exposes a fleet id different from the locally installed root. | Use a credential scoped to the existing fleet; `set-registry` deliberately never re-homes a machine. |
+| `GATEWAY_NOT_ROOT` | `a2a mesh gateway renew` ran on a member; only the home holding `mesh/fleet/root.key` can mint tokens. | Wait for the root's automatic renewal, or ask the root to run `a2a mesh fleet renew <gateway-id>`. |
+| `RENEWAL_NOT_ELIGIBLE` | `a2a mesh fleet renew` refused the row: unknown, the root itself, revoked, not validly signed, no recent heartbeat, or its token does not verify. | Follow the remedy printed with the error; for a member offline past expiry use `a2a mesh fleet enroll` as described under [Token renewal](#token-renewal). |
+| `TOKEN_ISSUER_RETIRED` | An automatic install refused a token signed by the previous (retired) fleet root. | Have the root renew with the current root; a deliberate manual `install-token` can still install it. |
+| `TOKEN_NOT_NEWER` | An automatic install refused a token that does not expire later than the installed one. | Nothing to do when a newer token is already installed; otherwise renew again on the root. |

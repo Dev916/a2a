@@ -297,6 +297,39 @@ pub fn sent_row(d: &Directive) -> Value {
     })
 }
 
+/// The `DirectiveOutcome` an outcome note carries: `Some` iff the note id has
+/// the outcome prefix and `refs.directive_outcome` deserializes.
+pub fn outcome_from_note(note: &Note) -> Option<DirectiveOutcome> {
+    if !note
+        .note_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with(DIRECTIVE_OUTCOME_NOTE_PREFIX))
+    {
+        return None;
+    }
+    serde_json::from_value(note.refs.get(DIRECTIVE_OUTCOME_REF)?.clone()).ok()
+}
+
+/// The sender-side `directive_outcome` row for `mesh/gateway/gateway.jsonl`.
+/// `from_gateway` is the gateway that reported the outcome (the target).
+pub fn outcome_row(from_gateway: &str, to_gateway: &str, o: &DirectiveOutcome) -> Value {
+    let mut row = json!({
+        "ts": Utc::now(),
+        "kind": DIRECTIVE_OUTCOME_KIND,
+        "directive_id": o.directive_id,
+        "from_gateway": from_gateway,
+        "to_gateway": to_gateway,
+        "verdict": o.verdict,
+    });
+    if let Some(reason) = &o.reason {
+        row["reason"] = json!(reason);
+    }
+    if let Some(summary) = &o.summary {
+        row["summary"] = json!(summary);
+    }
+    row
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingStore {
     Stored,
@@ -668,6 +701,45 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn outcome_from_note_requires_prefix_and_ref() {
+        let outcome = DirectiveOutcome::refused("01JDIRECTIVE0000000000000000", RefusedReason::Ungranted);
+        let mut note = Note {
+            note_id: Some(format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}{}", outcome.directive_id)),
+            from: DIRECTIVE_OUTCOME_PEER.to_string(),
+            to: DIRECTIVE_OUTCOME_PEER.to_string(),
+            ts: Utc::now(),
+            kind: "note".to_string(),
+            text: String::new(),
+            refs: json!({ (DIRECTIVE_OUTCOME_REF): outcome }),
+            extra: serde_json::Map::new(),
+        };
+        assert_eq!(outcome_from_note(&note), Some(outcome.clone()));
+        note.note_id = Some("ordinary-note".to_string());
+        assert_eq!(outcome_from_note(&note), None);
+        note.note_id = Some(format!("{DIRECTIVE_OUTCOME_NOTE_PREFIX}x"));
+        note.refs = json!({ (DIRECTIVE_OUTCOME_REF): { "verdict": "maybe" } });
+        assert_eq!(outcome_from_note(&note), None);
+    }
+
+    #[test]
+    fn outcome_row_omits_absent_options() {
+        let refused = DirectiveOutcome::refused("01JD", RefusedReason::Ungranted);
+        let row = outcome_row("gw-b", "gw-a", &refused);
+        assert_eq!(row["kind"], DIRECTIVE_OUTCOME_KIND);
+        assert_eq!(row["directive_id"], "01JD");
+        assert_eq!(row["from_gateway"], "gw-b");
+        assert_eq!(row["to_gateway"], "gw-a");
+        assert_eq!(row["verdict"], "refused");
+        assert_eq!(row["reason"], "DIRECTIVE_UNGRANTED");
+        assert!(row.get("summary").is_none());
+        assert!(row["ts"].is_string());
+        let acted = outcome_row("gw-b", "gw-a", &DirectiveOutcome::acted("01JD"));
+        assert_eq!(acted["verdict"], "acted");
+        assert!(acted.get("reason").is_none());
+        assert!(acted["summary"].is_string());
+    }
 
     #[test]
     fn preview_is_the_first_non_empty_line_capped() {

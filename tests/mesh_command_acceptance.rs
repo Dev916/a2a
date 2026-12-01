@@ -238,6 +238,30 @@ fn outcome_notes(home: &A2aHome) -> Vec<DirectiveOutcome> {
     outcomes
 }
 
+fn gateway_rows(home: &A2aHome, kind: &str) -> Vec<serde_json::Value> {
+    let path = home.root().join("mesh/gateway/gateway.jsonl");
+    let Ok(text) = fs::read_to_string(path) else { return vec![] };
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|r| r["kind"] == kind)
+        .collect()
+}
+
+/// Put every already-sent spool file for `to_gateway` back in the outbound
+/// queue, so the next pass genuinely redelivers the same notes.
+fn respool_sent(home: &A2aHome, to_gateway: &str) -> usize {
+    let outbound = home.root().join("mesh/outbound");
+    let sent = outbound.join("sent").join(to_gateway);
+    let queue = outbound.join(to_gateway);
+    fs::create_dir_all(&queue).unwrap();
+    let mut moved = 0;
+    for entry in fs::read_dir(&sent).unwrap().flatten() {
+        fs::rename(entry.path(), queue.join(entry.file_name())).unwrap();
+        moved += 1;
+    }
+    moved
+}
+
 #[test]
 fn a_granted_directive_is_imperative_at_the_target_and_its_outcome_routes_back() {
     let fleet = fleet();
@@ -282,6 +306,24 @@ fn a_granted_directive_is_imperative_at_the_target_and_its_outcome_routes_back()
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].directive_id, directive.directive_id);
     assert_eq!(outcomes[0].verdict, OutcomeVerdict::Acted);
+
+    let sent = gateway_rows(&fleet.a, "directive_sent");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["directive_id"], directive.directive_id);
+    let rows = gateway_rows(&fleet.a, "directive_outcome");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["directive_id"], directive.directive_id);
+    assert_eq!(rows[0]["verdict"], "acted");
+    assert_eq!(rows[0]["from_gateway"], fleet.gw_b);
+    assert_eq!(rows[0]["to_gateway"], fleet.gw_a);
+    // Redelivery of the same outcome note is a duplicate: no second row.
+    assert_eq!(respool_sent(&fleet.b, &fleet.gw_a), 1);
+    let again = deliver(&fleet.b, &cfg_b, &fleet.gw_a, &fleet.a, 103);
+    // A duplicate ack counts toward `delivered` too; `duplicates` names it.
+    assert_eq!(again.duplicates, 1, "{again:?}");
+    assert_eq!(again.rejected, 0, "{again:?}");
+    assert_eq!(gateway_rows(&fleet.a, "directive_outcome").len(), 1);
+    assert_eq!(outcome_notes(&fleet.a).len(), 1);
 }
 
 #[test]
@@ -318,6 +360,14 @@ fn an_ungranted_directive_renders_no_imperative_content_and_is_audited_refused()
     assert_eq!(outcomes[0].directive_id, directive.directive_id);
     assert_eq!(outcomes[0].verdict, OutcomeVerdict::Refused);
     assert_eq!(outcomes[0].reason.as_deref(), Some("DIRECTIVE_UNGRANTED"));
+
+    let rows = gateway_rows(&fleet.a, "directive_outcome");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["directive_id"], directive.directive_id);
+    assert_eq!(rows[0]["verdict"], "refused");
+    assert_eq!(rows[0]["reason"], "DIRECTIVE_UNGRANTED");
+    assert_eq!(rows[0]["from_gateway"], fleet.gw_b);
+    assert_eq!(rows[0]["to_gateway"], fleet.gw_a);
 }
 
 async fn wait_for(limit: Duration, label: &str, mut predicate: impl FnMut() -> bool) {

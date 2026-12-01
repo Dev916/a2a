@@ -392,6 +392,12 @@ pub fn receive_note(
     }
     let peer = PeerId::parse(&envelope.to_peer)?;
     write_note_file_with_id(home, &peer, &envelope.note)?;
+    if let Some(outcome) = directive::outcome_from_note(&envelope.note) {
+        super::append_gateway_row(
+            home,
+            &directive::outcome_row(&envelope.from_gateway, &envelope.to_gateway, &outcome),
+        );
+    }
     remember_delivered(home, &envelope.from_gateway, note_id)?;
     log_note_action(
         home,

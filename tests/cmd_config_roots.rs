@@ -130,3 +130,161 @@ fn add_root_reports_config_not_writable() {
         .unwrap()
         .contains("config.toml"));
 }
+
+fn json(out: &assert_cmd::assert::Assert) -> serde_json::Value {
+    serde_json::from_slice(&out.get_output().stdout).unwrap()
+}
+
+#[test]
+fn remove_root_drops_the_entry_preserves_comments_and_reports_json_shape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let keep = tmp.path().join("Keep");
+    let gone = tmp.path().join("Gone");
+    std::fs::create_dir_all(&keep).unwrap();
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "# keep this comment\nallowed_roots = []\n",
+    )
+    .unwrap();
+    run(&home, &["config", "add-root", keep.to_str().unwrap()]).success();
+    run(&home, &["config", "add-root", gone.to_str().unwrap()]).success();
+
+    let out = run(
+        &home,
+        &["--json", "config", "remove-root", gone.to_str().unwrap()],
+    )
+    .success();
+    let v = json(&out);
+    let canon_gone = std::fs::canonicalize(&gone).unwrap();
+    let canon_keep = std::fs::canonicalize(&keep).unwrap();
+    assert_eq!(v["data"]["removed"], true);
+    assert_eq!(v["data"]["path"], canon_gone.to_str().unwrap());
+    assert_eq!(
+        v["data"]["allowed_roots"],
+        serde_json::json!([canon_keep.to_str().unwrap()])
+    );
+    let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(text.contains("# keep this comment"), "{text}");
+    assert!(!text.contains(canon_gone.to_str().unwrap()), "{text}");
+    assert!(text.contains(canon_keep.to_str().unwrap()), "{text}");
+}
+
+/// The main use: the directory was deleted, and the entry must still go —
+/// spelled the way the user would type it (macOS tempdirs live under the
+/// `/var` → `/private/var` symlink, and add-root wrote the canonical form).
+#[test]
+fn remove_root_works_when_the_directory_no_longer_exists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let gone = tmp.path().join("deleted-worktree");
+    std::fs::create_dir_all(&gone).unwrap();
+    run(&home, &["config", "add-root", gone.to_str().unwrap()]).success();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let out = run(&home, &["config", "remove-root", gone.to_str().unwrap()]).success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.starts_with("removed: "), "{stdout}");
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(
+        !stderr.contains("deleted-worktree"),
+        "no per-command warning about the dead root: {stderr}"
+    );
+    let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!text.contains("deleted-worktree"), "{text}");
+}
+
+#[test]
+fn remove_root_of_an_unlisted_path_succeeds_and_says_so() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let never = tmp.path().join("never-added");
+
+    let out = run(
+        &home,
+        &["--json", "config", "remove-root", never.to_str().unwrap()],
+    )
+    .success();
+    let v = json(&out);
+    assert_eq!(v["data"]["removed"], false);
+    assert_eq!(v["data"]["allowed_roots"], serde_json::json!([]));
+    assert!(
+        !home.join("config.toml").exists(),
+        "a no-op removal must not create config.toml"
+    );
+
+    let out = run(&home, &["config", "remove-root", never.to_str().unwrap()]).success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.starts_with("not listed: "), "{stdout}");
+}
+
+#[test]
+fn prune_roots_drops_only_entries_whose_directory_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let keep = tmp.path().join("Keep");
+    let gone_a = tmp.path().join("gone-a");
+    let gone_b = tmp.path().join("gone-b");
+    for d in [&keep, &gone_a, &gone_b] {
+        std::fs::create_dir_all(d).unwrap();
+        run(&home, &["config", "add-root", d.to_str().unwrap()]).success();
+    }
+    let canon_keep = std::fs::canonicalize(&keep).unwrap();
+    let canon_a = std::fs::canonicalize(&gone_a).unwrap();
+    let canon_b = std::fs::canonicalize(&gone_b).unwrap();
+    std::fs::remove_dir_all(&gone_a).unwrap();
+    std::fs::remove_dir_all(&gone_b).unwrap();
+
+    let out = run(&home, &["--json", "config", "prune-roots"]).success();
+    let v = json(&out);
+    assert_eq!(
+        v["data"]["pruned"],
+        serde_json::json!([canon_a.to_str().unwrap(), canon_b.to_str().unwrap()])
+    );
+    assert_eq!(
+        v["data"]["allowed_roots"],
+        serde_json::json!([canon_keep.to_str().unwrap()])
+    );
+    let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!text.contains("gone-a") && !text.contains("gone-b"), "{text}");
+
+    let out = run(&home, &["config", "prune-roots"]).success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.starts_with("nothing to prune"), "{stdout}");
+}
+
+#[test]
+fn prune_roots_human_output_names_each_dropped_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let gone = tmp.path().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    run(&home, &["config", "add-root", gone.to_str().unwrap()]).success();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let out = run(&home, &["config", "prune-roots"]).success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(stdout.starts_with("pruned 1 missing root(s):"), "{stdout}");
+    assert!(stdout.contains("gone"), "{stdout}");
+    assert!(stdout.contains("config.toml"), "{stdout}");
+}
+
+/// A dead root is one doctor line, not a warning on every command.
+#[test]
+fn a_dead_root_prints_no_per_command_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let gone = tmp.path().join("gone-root");
+    std::fs::create_dir_all(&gone).unwrap();
+    run(&home, &["config", "add-root", gone.to_str().unwrap()]).success();
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    let out = run(&home, &["--json", "config", "show"]).success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(!stderr.contains("gone-root"), "{stderr}");
+    let out = run(&home, &["--json", "ls"]).success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(!stderr.contains("gone-root"), "{stderr}");
+}

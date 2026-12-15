@@ -277,6 +277,52 @@ fn allowed_roots_warns_when_only_implicit_worktrees_root_remains() {
         .contains("a2a config add-root"));
 }
 
+/// A root whose directory is gone is ONE doctor line — a warn naming every
+/// dead entry, with `prune-roots` as the remedy — instead of a warning printed
+/// by every command.
+#[test]
+fn allowed_roots_warns_naming_dead_entries_with_prune_remedy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("h");
+    let live = tmp.path().join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let dead_a = tmp.path().join("dead-a");
+    let dead_b = tmp.path().join("dead-b");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "allowed_roots = [{:?}, {:?}, {:?}]\n",
+            live.to_str().unwrap(),
+            dead_a.to_str().unwrap(),
+            dead_b.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let mut c = a2a(&home, tmp.path());
+    c.args(["--json", "doctor"])
+        .env("CODEX_HOME", tmp.path().join("codex-home"))
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("A2A_ALLOWED_ROOTS");
+    let out = c.assert();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(
+        !stderr.contains("dead-a"),
+        "no stray per-command warning: {stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["data"]["checks"].as_array().unwrap().len(), CHECK_IDS.len());
+    let roots = check(&v, "allowed_roots");
+    assert_eq!(roots["status"], "warn", "{roots}");
+    let d = roots["detail"].as_str().unwrap();
+    assert!(d.contains("dead-a") && d.contains("dead-b"), "{d}");
+    assert!(d.contains("live"), "the usable root is still listed: {d}");
+    assert!(
+        roots["remedy"].as_str().unwrap().contains("a2a config prune-roots"),
+        "{roots}"
+    );
+}
+
 #[test]
 fn missing_codex_fails_exit_9() {
     let tmp = tempfile::tempdir().unwrap();

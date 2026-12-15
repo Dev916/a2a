@@ -574,6 +574,19 @@ entire tree — that is how the test suite stays hermetic. Two variables are
 switches rather than settings: `A2A_BROKER_DISABLE=1`
 ([Transports](#transports)) and `A2A_OWNER` ([Owner scoping](#owner-scoping)).
 
+`allowed_roots` has its own editors, which keep the rest of `config.toml`
+(comments included) as written:
+
+```bash
+a2a config add-root ~/dev        # allow spawns under a directory
+a2a config remove-root ~/dev/old # drop one; the directory may already be gone
+a2a config prune-roots           # drop every entry whose directory is gone
+```
+
+An entry whose directory no longer exists is ignored silently by every
+command; `a2a doctor`'s `allowed_roots` check names it (a warn, remedy
+`prune-roots`), and so does a spawn refused with `CWD_NOT_ALLOWED`.
+
 ## Mesh
 
 The mesh is the same-machine coordination plane for Claude Code sessions and

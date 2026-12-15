@@ -472,6 +472,14 @@ pub enum ConfigCmd {
         #[arg(value_name = "DIR")]
         path: PathBuf,
     },
+    /// Remove a directory from allowed_roots (it need not exist any more)
+    RemoveRoot {
+        /// The allowed_roots entry to drop, spelled any way that resolves to it
+        #[arg(value_name = "DIR")]
+        path: PathBuf,
+    },
+    /// Drop every allowed_roots entry whose directory no longer exists
+    PruneRoots,
 }
 
 /// The two halves of `a2a sync`, both declared from the release that ships

@@ -712,6 +712,10 @@ pub struct Config {
     pub codex_version_range: String,
     /// CANONICALIZED at load; default `[~/dev]`.
     pub allowed_roots: Vec<PathBuf>,
+    /// Configured `allowed_roots` entries that did not resolve at load, as
+    /// written. Not an error and not a per-command warning: `a2a doctor`
+    /// reports them once and a refused spawn names them (a2a-xl9).
+    pub missing_allowed_roots: Vec<PathBuf>,
     pub lanes: BTreeMap<Lane, LaneConfig>,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub broker: BrokerConfig,
@@ -879,6 +883,7 @@ pub fn load(home: &A2aHome) -> Result<(Config, Origins, Vec<String>), AppError> 
         codex_bin: None,
         codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
         allowed_roots: default_allowed_roots(),
+        missing_allowed_roots: Vec::new(),
         lanes,
         profiles,
         broker: BrokerConfig::default(),
@@ -908,7 +913,10 @@ pub fn load(home: &A2aHome) -> Result<(Config, Origins, Vec<String>), AppError> 
     }
     apply_env(&mut cfg, &mut origins)?;
 
-    cfg.allowed_roots = canonicalize_roots(std::mem::take(&mut cfg.allowed_roots), &mut warnings);
+    cfg.allowed_roots = canonicalize_roots(
+        std::mem::take(&mut cfg.allowed_roots),
+        &mut cfg.missing_allowed_roots,
+    );
     append_implicit_worktrees_root(home, &mut cfg.allowed_roots);
     append_implicit_work_root(home, &mut cfg.allowed_roots);
     Ok((cfg, origins, warnings))
@@ -971,10 +979,12 @@ fn append_implicit_work_root(home: &A2aHome, roots: &mut Vec<PathBuf>) {
 }
 
 /// Canonicalize each root (resolving symlinks such as macOS `/tmp` →
-/// `/private/tmp`); entries that do not exist are dropped with a warning.
-pub(crate) fn canonicalize_roots(raw: Vec<PathBuf>, warnings: &mut Vec<String>) -> Vec<PathBuf> {
+/// `/private/tmp`); entries that do not exist are dropped and recorded in
+/// `missing`, as written. Deliberately NOT a warning: a deleted worktree root
+/// used to print one line on every command for weeks. `a2a doctor` reports
+/// them once, and a refused spawn names them (a2a-xl9).
+pub(crate) fn canonicalize_roots(raw: Vec<PathBuf>, missing: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut dropped = Vec::new();
     for p in raw {
         match std::fs::canonicalize(&p) {
             Ok(c) => {
@@ -982,19 +992,12 @@ pub(crate) fn canonicalize_roots(raw: Vec<PathBuf>, warnings: &mut Vec<String>) 
                     out.push(c);
                 }
             }
-            Err(e) => dropped.push((p, e)),
+            Err(_) => {
+                if !missing.contains(&p) {
+                    missing.push(p);
+                }
+            }
         }
-    }
-    let remedy = if out.is_empty() {
-        " -- run `a2a config add-root <dir>` to point a2a at this machine's project directories"
-    } else {
-        ""
-    };
-    for (p, e) in dropped {
-        warnings.push(format!(
-            "dropping allowed_roots entry {} ({e}){remedy}",
-            p.display()
-        ));
     }
     out
 }
@@ -1958,17 +1961,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_allowed_root_is_dropped_with_a_warning() {
-        let mut warnings = vec![];
+    fn missing_allowed_root_is_dropped_and_recorded() {
+        let mut missing = vec![];
         let roots = canonicalize_roots(
             vec!["/definitely/not/a/real/root".into(), "/tmp".into()],
-            &mut warnings,
+            &mut missing,
         );
         assert_eq!(roots.len(), 1);
-        assert_eq!(warnings.len(), 1);
-        assert!(
-            warnings[0].contains("/definitely/not/a/real/root"),
-            "{warnings:?}"
+        assert_eq!(
+            missing,
+            vec![PathBuf::from("/definitely/not/a/real/root")],
+            "the dead entry is kept as written, for doctor and spawn to name"
         );
     }
 
@@ -2053,6 +2056,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2160,6 +2164,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2204,6 +2209,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2269,6 +2275,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2325,6 +2332,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2365,6 +2373,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2427,6 +2436,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2466,6 +2476,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2497,6 +2508,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),
@@ -2535,6 +2547,7 @@ mod tests {
                 codex_bin: None,
                 codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
                 allowed_roots: vec![],
+                missing_allowed_roots: vec![],
                 lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
                 profiles: default_profiles(),
                 broker: BrokerConfig::default(),
@@ -2628,6 +2641,7 @@ mod tests {
             codex_bin: None,
             codex_version_range: DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Lane::ALL.iter().map(|l| (*l, default_lane(*l))).collect(),
             profiles: default_profiles(),
             broker: BrokerConfig::default(),

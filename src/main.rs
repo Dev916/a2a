@@ -62,6 +62,8 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Show { .. } => "config show",
             ConfigCmd::AddRoot { .. } => "config add-root",
+            ConfigCmd::RemoveRoot { .. } => "config remove-root",
+            ConfigCmd::PruneRoots => "config prune-roots",
         },
         Cmd::Broker { cmd } => match cmd {
             BrokerCmd::Run { .. } => "broker run",
@@ -308,6 +310,21 @@ fn run(cli: &Cli) -> Result<Outcome, AppError> {
             ConfigCmd::AddRoot { path } => {
                 let home = A2aHome::resolve(cli.global.home.as_deref())?;
                 a2a::commands::config_roots::run(&home, path, cli.global.json, cli.global.quiet)
+                    .map(Outcome::from)
+            }
+            ConfigCmd::RemoveRoot { path } => {
+                let home = A2aHome::resolve(cli.global.home.as_deref())?;
+                a2a::commands::config_roots::run_remove(
+                    &home,
+                    path,
+                    cli.global.json,
+                    cli.global.quiet,
+                )
+                .map(Outcome::from)
+            }
+            ConfigCmd::PruneRoots => {
+                let home = A2aHome::resolve(cli.global.home.as_deref())?;
+                a2a::commands::config_roots::run_prune(&home, cli.global.json, cli.global.quiet)
                     .map(Outcome::from)
             }
         },

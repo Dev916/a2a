@@ -75,6 +75,216 @@ pub(crate) fn add_root(home: &A2aHome, path: &Path) -> Result<AddRoot, AppError>
     })
 }
 
+pub(crate) struct RemoveRoot {
+    pub removed: bool,
+    pub path: PathBuf,
+    /// The entries left in config.toml, as written — dead ones included.
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// `a2a config remove-root <dir>` — idempotent; the directory need not exist
+/// (a deleted worktree root is the main reason to run it).
+pub fn run_remove(
+    home: &A2aHome,
+    path: &Path,
+    json_mode: bool,
+    _quiet: bool,
+) -> Result<Value, AppError> {
+    let out = remove_root(home, path)?;
+    if json_mode {
+        Ok(json!({
+            "removed": out.removed,
+            "path": out.path,
+            "allowed_roots": out.allowed_roots,
+        }))
+    } else {
+        let verb = if out.removed { "removed" } else { "not listed" };
+        Ok(Value::String(format!(
+            "{verb}: {}\nconfig: {}",
+            out.path.display(),
+            config_path(home).display()
+        )))
+    }
+}
+
+pub(crate) fn remove_root(home: &A2aHome, path: &Path) -> Result<RemoveRoot, AppError> {
+    let wanted = match_key(path);
+    let cfg_path = config_path(home);
+    let mut doc = read_config_doc(&cfg_path)?;
+    let entries = configured_entries(&doc)?;
+    let keep: Vec<bool> = entries.iter().map(|e| match_key(e) != wanted).collect();
+    let removed = keep.iter().any(|k| !k);
+    if removed {
+        ensure_config_writable(home)?;
+        retain_entries(&mut doc, &keep)?;
+        write_config_doc(&cfg_path, &doc)?;
+    }
+    Ok(RemoveRoot {
+        removed,
+        path: wanted,
+        allowed_roots: kept(entries, &keep),
+    })
+}
+
+pub(crate) struct PruneRoots {
+    pub pruned: Vec<PathBuf>,
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// `a2a config prune-roots` — drop every allowed_roots entry whose directory
+/// is gone. "Gone" is exactly what `config::load` drops: the entry does not
+/// canonicalize.
+pub fn run_prune(home: &A2aHome, json_mode: bool, _quiet: bool) -> Result<Value, AppError> {
+    let out = prune_roots(home)?;
+    if json_mode {
+        Ok(json!({
+            "pruned": out.pruned,
+            "allowed_roots": out.allowed_roots,
+        }))
+    } else if out.pruned.is_empty() {
+        Ok(Value::String(format!(
+            "nothing to prune: every allowed_roots entry exists\nconfig: {}",
+            config_path(home).display()
+        )))
+    } else {
+        Ok(Value::String(format!(
+            "pruned {} missing root(s): {}\nconfig: {}",
+            out.pruned.len(),
+            out.pruned
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            config_path(home).display()
+        )))
+    }
+}
+
+pub(crate) fn prune_roots(home: &A2aHome) -> Result<PruneRoots, AppError> {
+    let cfg_path = config_path(home);
+    let mut doc = read_config_doc(&cfg_path)?;
+    let entries = configured_entries(&doc)?;
+    let keep: Vec<bool> = entries
+        .iter()
+        .map(|e| std::fs::canonicalize(e).is_ok())
+        .collect();
+    let pruned: Vec<PathBuf> = entries
+        .iter()
+        .zip(&keep)
+        .filter(|(_, k)| !**k)
+        .map(|(e, _)| e.clone())
+        .collect();
+    if !pruned.is_empty() {
+        ensure_config_writable(home)?;
+        retain_entries(&mut doc, &keep)?;
+        write_config_doc(&cfg_path, &doc)?;
+    }
+    Ok(PruneRoots {
+        pruned,
+        allowed_roots: kept(entries, &keep),
+    })
+}
+
+/// The spelling two paths are compared in. add-root writes the canonical
+/// form, but a root being removed has usually been deleted and no longer
+/// canonicalizes — so resolve the longest existing ancestor (that is where
+/// symlinks such as macOS `/var` → `/private/var` live) and re-attach the
+/// rest. Relative input is taken against the current directory, as add-root
+/// takes it.
+fn match_key(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut lexical = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    let mut ancestor = lexical.as_path();
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(c) = std::fs::canonicalize(ancestor) {
+            let mut out = c;
+            for part in rest.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (ancestor.parent(), ancestor.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                ancestor = parent;
+            }
+            _ => return lexical,
+        }
+    }
+}
+
+fn kept(entries: Vec<PathBuf>, keep: &[bool]) -> Vec<PathBuf> {
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| **k)
+        .map(|(e, _)| e)
+        .collect()
+}
+
+/// Every allowed_roots entry, as written — unlike [`configured_roots`], which
+/// keeps only those that canonicalize.
+fn configured_entries(doc: &DocumentMut) -> Result<Vec<PathBuf>, AppError> {
+    let Some(arr) = roots_array(doc)? else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::new();
+    for v in arr {
+        let Some(s) = v.as_str() else {
+            return Err(roots_not_strings());
+        };
+        out.push(PathBuf::from(s));
+    }
+    Ok(out)
+}
+
+/// Drop the entries whose `keep` flag is false, in place, so every comment and
+/// the formatting of the survivors is left as the user wrote it.
+fn retain_entries(doc: &mut DocumentMut, keep: &[bool]) -> Result<(), AppError> {
+    let arr = doc["allowed_roots"]
+        .as_array_mut()
+        .ok_or_else(roots_not_strings)?;
+    let mut i = 0;
+    arr.retain(|_| {
+        let k = keep[i];
+        i += 1;
+        k
+    });
+    Ok(())
+}
+
+fn roots_array(doc: &DocumentMut) -> Result<Option<&Array>, AppError> {
+    let Some(item) = doc.get("allowed_roots") else {
+        return Ok(None);
+    };
+    item.as_array().map(Some).ok_or_else(roots_not_strings)
+}
+
+fn roots_not_strings() -> AppError {
+    AppError::new(
+        "CONFIG_INVALID",
+        ExitCode::Precondition,
+        "allowed_roots must be an array of strings",
+    )
+    .remedy("fix allowed_roots in $A2A_HOME/config.toml")
+}
+
 pub(crate) fn set_mesh_gateway_bool(
     home: &A2aHome,
     field: &str,

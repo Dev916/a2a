@@ -485,8 +485,46 @@ fn env_inheritance(_ctx: &Ctx) -> Check {
     )
 }
 
+/// One line for the whole allowed-roots story: the usable project roots, and —
+/// the a2a-xl9 half — any configured entry whose directory is gone. A dead
+/// entry is a warn with `prune-roots` as the remedy here, and nowhere else:
+/// `config::load` no longer prints a warning for it on every command.
 fn allowed_roots(ctx: &Ctx) -> Check {
     let roots = config::non_implicit_allowed_roots(&ctx.home, &ctx.cfg.allowed_roots);
+    let missing = &ctx.cfg.missing_allowed_roots;
+    let listed = roots
+        .iter()
+        .map(|r| r.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !missing.is_empty() {
+        let dead = missing
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let usable = if roots.is_empty() {
+            "no usable project roots".to_string()
+        } else {
+            format!("{} usable project root(s): {listed}", roots.len())
+        };
+        let mut remedy = "run `a2a config prune-roots` to drop the dead entries".to_string();
+        if std::env::var_os("A2A_ALLOWED_ROOTS").is_some() {
+            remedy.push_str(" (entries set through A2A_ALLOWED_ROOTS must be fixed there)");
+        }
+        if roots.is_empty() {
+            remedy.push_str(", then `a2a config add-root <dir>` for the project parent directory");
+        }
+        return Check::warn(
+            "allowed_roots",
+            format!(
+                "{} allowed_roots entr{} no longer exist: {dead}; {usable}",
+                missing.len(),
+                if missing.len() == 1 { "y" } else { "ies" }
+            ),
+        )
+        .remedy(remedy);
+    }
     if roots.is_empty() {
         Check::warn(
             "allowed_roots",
@@ -496,15 +534,7 @@ fn allowed_roots(ctx: &Ctx) -> Check {
     } else {
         Check::ok(
             "allowed_roots",
-            format!(
-                "{} configured project root(s): {}",
-                roots.len(),
-                roots
-                    .iter()
-                    .map(|r| r.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            format!("{} configured project root(s): {listed}", roots.len()),
         )
     }
 }
@@ -1788,6 +1818,7 @@ mod tests {
             codex_bin: Some(bin.clone()),
             codex_version_range: crate::config::DEFAULT_CODEX_VERSION_RANGE.to_string(),
             allowed_roots: vec![],
+            missing_allowed_roots: vec![],
             lanes: Default::default(),
             profiles: crate::config::default_profiles(),
             broker: Default::default(),

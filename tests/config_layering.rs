@@ -156,13 +156,13 @@ fn unknown_key_warns_on_stderr_but_succeeds() {
     );
 }
 
-/// Canonicalization and the dropped-root warning — plus the IMPLICIT worktrees
+/// Canonicalization and the silently dropped root — plus the IMPLICIT worktrees
 /// root, which this home is the one existing case for: `A2A_HOME` is the
 /// tempdir itself (canonically `/private/var/folders/…` on macOS) while the one
 /// surviving allowed root is `/tmp` → `/private/tmp`, so `<home>/worktrees` is
 /// under no configured root and is appended LAST.
 #[test]
-fn allowed_roots_canonicalized_and_missing_dropped_with_warning() {
+fn allowed_roots_canonicalized_and_missing_dropped_silently() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("no-such-root");
     let out = Command::cargo_bin("a2a")
@@ -194,10 +194,12 @@ fn allowed_roots_canonicalized_and_missing_dropped_with_warning() {
             .unwrap()),
         "$A2A_HOME/worktrees is an allowed root by construction, and comes last"
     );
+    // A dead root is reported once, by `a2a doctor`'s allowed_roots check —
+    // not as a warning on every command (a2a-xl9).
     let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("no-such-root"),
-        "stderr must name the dropped root: {stderr}"
+        !stderr.contains("no-such-root"),
+        "a dropped root is doctor's to report, not every command's: {stderr}"
     );
     assert_eq!(v["data"]["origins"], serde_json::Value::Null);
 }
@@ -267,6 +269,53 @@ fn missing_default_roots_warn_with_add_root_remedy_when_no_non_implicit_roots_su
             .unwrap()
             .contains("a2a config add-root <dir>"),
         "spawn should tell first-run users how to configure roots: {v}"
+    );
+}
+
+/// With the per-command warning gone, a refused spawn is where a dead root
+/// must still be named: the user learns why their configured root did not
+/// admit the cwd, and how to clean it up.
+#[test]
+fn spawn_refusal_names_dead_allowed_roots_and_the_prune_remedy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("a2a-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let dead = tmp.path().join("deleted-root");
+    std::fs::write(
+        home.join("config.toml"),
+        format!("allowed_roots = [{:?}]\n", dead.to_str().unwrap()),
+    )
+    .unwrap();
+    let brief = tmp.path().join("brief.md");
+    std::fs::write(&brief, "x\n").unwrap();
+    let cwd = tmp.path().join("real-project");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let out = Command::cargo_bin("a2a")
+        .unwrap()
+        .env("A2A_HOME", &home)
+        .env("HOME", tmp.path().join("user-home"))
+        .env_remove("A2A_ALLOWED_ROOTS")
+        .env("A2A_CODEX_BIN", common::stub_path())
+        .env("A2A_BROKER_DISABLE", "1")
+        .args(["--json", "spawn", "--lane", "general", "--cwd"])
+        .arg(&cwd)
+        .arg("--brief")
+        .arg(&brief)
+        .assert()
+        .code(9);
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["error"]["code"], "CWD_NOT_ALLOWED");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("none are configured on this machine"), "{v}");
+    assert!(message.contains("deleted-root"), "the dead entry is named: {v}");
+    assert!(message.contains("a2a config prune-roots"), "{v}");
+    assert!(
+        v["error"]["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("a2a config add-root <dir>"),
+        "{v}"
     );
 }
 

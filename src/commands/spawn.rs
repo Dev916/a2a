@@ -311,6 +311,7 @@ pub fn run_with_overrides(
         lane,
         args.cwd.as_deref(),
         &mut cfg.allowed_roots,
+        &cfg.missing_allowed_roots,
         json_mode,
         quiet,
     )?;
@@ -1556,6 +1557,7 @@ fn resolve_cwd(
     lane: Lane,
     requested: Option<&Path>,
     roots: &mut Vec<PathBuf>,
+    missing: &[PathBuf],
     json_mode: bool,
     quiet: bool,
 ) -> Result<CwdPlan, AppError> {
@@ -1591,7 +1593,7 @@ fn resolve_cwd(
     })?;
     probe_cwd_writable(&canon)?;
     if !roots.iter().any(|root| is_under(&canon, root)) {
-        return rescue_or_refuse_cwd(home, &canon, roots, json_mode, quiet);
+        return rescue_or_refuse_cwd(home, &canon, roots, missing, json_mode, quiet);
     }
     Ok(CwdPlan::Fixed(canon))
 }
@@ -1600,6 +1602,7 @@ fn rescue_or_refuse_cwd(
     home: &A2aHome,
     canon: &Path,
     roots: &mut Vec<PathBuf>,
+    missing: &[PathBuf],
     json_mode: bool,
     quiet: bool,
 ) -> Result<CwdPlan, AppError> {
@@ -1638,6 +1641,7 @@ fn rescue_or_refuse_cwd(
                 home,
                 canon,
                 roots,
+                missing,
                 Some(format!("reading stdin: {e}")),
             ));
         }
@@ -1650,7 +1654,7 @@ fn rescue_or_refuse_cwd(
                 root.display(),
                 canon.display()
             );
-            return Err(cwd_not_allowed(home, canon, roots, None));
+            return Err(cwd_not_allowed(home, canon, roots, missing, None));
         }
         let written = crate::commands::config_roots::add_root(home, &root)?;
         eprintln!(
@@ -1672,7 +1676,7 @@ fn rescue_or_refuse_cwd(
         )),
         _ => None,
     };
-    Err(cwd_not_allowed(home, canon, roots, note))
+    Err(cwd_not_allowed(home, canon, roots, missing, note))
 }
 
 pub(crate) fn rescue_eligibility(
@@ -1721,6 +1725,7 @@ fn cwd_not_allowed(
     home: &A2aHome,
     canon: &Path,
     roots: &[PathBuf],
+    missing: &[PathBuf],
     note: Option<String>,
 ) -> AppError {
     let mut message = format!(
@@ -1728,6 +1733,19 @@ fn cwd_not_allowed(
         canon.display(),
         allowed_roots_listing(home, roots)
     );
+    // The one place besides `a2a doctor` a dead root is still named: config
+    // load no longer warns about it, and a refusal is exactly when the user
+    // needs to know the root they configured is not there (a2a-xl9).
+    if !missing.is_empty() {
+        message.push_str(&format!(
+            "; configured allowed_roots that no longer exist: {} -- `a2a config prune-roots` drops them",
+            missing
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     if let Some(note) = note {
         message.push_str("; ");
         message.push_str(&note);
@@ -2391,13 +2409,14 @@ mod tests {
             Lane::Research,
             Some(Path::new("/tmp")),
             &mut roots,
+            &[],
             true,
             false,
         )
         .unwrap_err();
         assert_eq!(err.code, "RESEARCH_CWD_FIXED");
         assert!(matches!(
-            resolve_cwd(&home, Lane::Research, None, &mut roots, true, false),
+            resolve_cwd(&home, Lane::Research, None, &mut roots, &[], true, false),
             Ok(CwdPlan::Scratch)
         ));
     }

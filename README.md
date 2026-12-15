@@ -187,6 +187,21 @@ a2a gc --age 7d              # reclaim terminal workers, leaving a tombstone per
 `gc` removes **terminal workers only** — there is no flag that overrides that —
 and every removal leaves a tombstone in `index.jsonl` so an id is never reused.
 
+Nothing runs `gc` for you unless you schedule it. `install-schedule` mirrors
+`a2a mesh gateway install-service`: a per-user LaunchAgent `dev.a2a.gc`
+(`~/Library/LaunchAgents/dev.a2a.gc.plist`) on macOS, a systemd user timer
+`a2a-gc.timer` on Linux, logging to `$A2A_HOME/logs/gc.log`, and it also runs
+once at load/login. A non-default home is passed through as `--home`.
+
+```bash
+a2a gc install-schedule                       # daily at 04:17
+a2a gc install-schedule --daily 03:30 --all   # also reclaim other owners' workers
+a2a gc uninstall-schedule
+```
+
+The schedule has no `A2A_OWNER`, so without `--all` it reclaims unowned
+workers (plus peers and mesh checkouts) only.
+
 ---
 
 ## Transports

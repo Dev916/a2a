@@ -86,3 +86,17 @@ fn mesh_renew_subcommands_are_on_the_surface() {
     assert!(stdout.contains("--out <FILE>"), "{stdout}");
     assert!(stdout.contains("<GATEWAY_ID>"), "{stdout}");
 }
+
+#[test]
+fn gc_schedule_and_config_root_subcommands_are_on_the_surface() {
+    for (args, flag) in [
+        (["gc", "install-schedule", "--help"].as_slice(), "--daily"),
+        (["gc", "uninstall-schedule", "--help"].as_slice(), "--json"),
+        (["config", "remove-root", "--help"].as_slice(), "<DIR>"),
+        (["config", "prune-roots", "--help"].as_slice(), "--json"),
+    ] {
+        let out = Command::cargo_bin("a2a").unwrap().args(args).assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert!(stdout.contains(flag), "{args:?}: {stdout}");
+    }
+}

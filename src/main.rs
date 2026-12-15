@@ -1,5 +1,5 @@
 use a2a::cli::{
-    BrokerCmd, Cli, Cmd, ConfigCmd, MeshCmd, MeshCommandCmd, MeshFleetCmd, MeshGatewayCmd,
+    BrokerCmd, Cli, Cmd, ConfigCmd, GcCmd, MeshCmd, MeshCommandCmd, MeshFleetCmd, MeshGatewayCmd,
     MeshWorkCmd, ObserveCmd, SyncCmd,
 };
 use a2a::home::A2aHome;
@@ -56,7 +56,11 @@ fn command_name(cmd: &Cmd) -> &'static str {
         Cmd::Interrupt { .. } => "interrupt",
         Cmd::Kill { .. } => "kill",
         Cmd::Resume { .. } => "resume",
-        Cmd::Gc { .. } => "gc",
+        Cmd::Gc { cmd, .. } => match cmd {
+            None => "gc",
+            Some(GcCmd::InstallSchedule { .. }) => "gc install-schedule",
+            Some(GcCmd::UninstallSchedule) => "gc uninstall-schedule",
+        },
         Cmd::Doctor => "doctor",
         Cmd::Update { .. } => "update",
         Cmd::Config { cmd } => match cmd {
@@ -261,6 +265,21 @@ fn run(cli: &Cli) -> Result<Outcome, AppError> {
             )
         }
         Cmd::Gc {
+            cmd: Some(GcCmd::InstallSchedule { daily, all }),
+            ..
+        } => {
+            let home = A2aHome::resolve(cli.global.home.as_deref())?;
+            a2a::commands::gc_schedule::install(&home, *daily, *all, cli.global.quiet)
+        }
+        Cmd::Gc {
+            cmd: Some(GcCmd::UninstallSchedule),
+            ..
+        } => {
+            let home = A2aHome::resolve(cli.global.home.as_deref())?;
+            a2a::commands::gc_schedule::uninstall(&home, cli.global.quiet)
+        }
+        Cmd::Gc {
+            cmd: None,
             age,
             dry_run,
             all,

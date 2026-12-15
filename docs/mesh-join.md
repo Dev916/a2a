@@ -96,6 +96,10 @@ To survive reboot, install the per-user service instead:
 a2a mesh gateway install-service
 ```
 
+Schedule the daily cleanup the same way (`a2a gc install-schedule`, see the
+README's "Clean up" section) so finished workers and peer directories do not
+pile up.
+
 Verify from either machine:
 
 ```sh

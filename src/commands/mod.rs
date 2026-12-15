@@ -125,6 +125,7 @@ pub mod config_roots;
 pub mod config_show;
 pub mod doctor;
 pub mod gc;
+pub mod gc_schedule;
 pub mod gen_skills;
 pub mod interrupt;
 pub mod kill;

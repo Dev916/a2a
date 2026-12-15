@@ -155,7 +155,11 @@ pub enum Cmd {
     /// Reclaim finished workers' directories, leaving a tombstone per removal.
     /// Terminal states only — a worker that is still actionable is never
     /// removed, and there is no flag that overrides that.
+    #[command(args_conflicts_with_subcommands = true)]
     Gc {
+        /// Schedule management; with none, gc runs now
+        #[command(subcommand)]
+        cmd: Option<GcCmd>,
         /// Only reclaim workers idle this long, measured from their last event
         /// — `30s`, `10m`, `2h`, `7d`
         #[arg(long, value_name = "DUR", default_value = "7d",
@@ -456,6 +460,25 @@ impl From<MsgKindArg> for crate::inbox::MsgKind {
             MsgKindArg::Steer => crate::inbox::MsgKind::Steer,
         }
     }
+}
+
+#[derive(Subcommand)]
+pub enum GcCmd {
+    /// Run `a2a gc` daily as a per-user LaunchAgent (macOS) or systemd timer
+    /// (Linux), label dev.a2a.gc, logging to $A2A_HOME/logs/gc.log
+    InstallSchedule {
+        /// Time of day to run, 24-hour HH:MM local time
+        #[arg(long, value_name = "HH:MM",
+              default_value = crate::commands::gc_schedule::DEFAULT_DAILY,
+              value_parser = crate::commands::gc_schedule::parse_daily)]
+        daily: crate::commands::gc_schedule::Daily,
+        /// Pass --all to the scheduled gc (the schedule has no A2A_OWNER, so
+        /// without it only unowned workers are reclaimed)
+        #[arg(long)]
+        all: bool,
+    },
+    /// Remove the daily gc schedule
+    UninstallSchedule,
 }
 
 #[derive(Subcommand)]
